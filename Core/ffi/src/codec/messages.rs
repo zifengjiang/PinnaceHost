@@ -132,24 +132,6 @@ pub enum ControlRequest {
     PressDockMenuItem { path: String, item: Vec<Integer> },
     /// Sets the continuous value of the Touch Bar slider at `path`.
     SetTouchBarValue { pid: i32, path: Vec<Integer>, value: f64 },
-    /// Lists recent structured threads across plugins, or for `provider` alone, answered with `surfaceThreads`.
-    FetchSurfaceThreads {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        provider: Option<String>,
-    },
-    /// Streams structured blocks and status changes of thread `id` from byte offset `cursor`, answered with
-    /// `surfaceUpdate`.
-    WatchSurfaceThread { provider: String, id: String, cursor: u64 },
-    /// Stops streaming updates for thread `id`.
-    UnwatchSurfaceThread { provider: String, id: String },
-    /// Performs a discrete action on thread `id` (or creates a thread when `id` is nil); only the operating session's
-    /// is heard.
-    PerformSurfaceAction {
-        provider: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        id: Option<String>,
-        action: SurfaceAction,
-    },
 }
 
 /// Host → client control messages, the CBOR on `RelayChannel.control` (`Host/Protocol/v1.md`, section 5.2). Pictures of
@@ -258,20 +240,6 @@ pub enum ControlResponse {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rect: Option<WireRect>,
     },
-    /// Recent structured threads across active plugins, answering `fetchSurfaceThreads` and pushed when thread statuses
-    /// change.
-    SurfaceThreads { threads: Vec<SurfaceThread> },
-    /// Incremental or initial structured blocks and status for thread `id`.
-    SurfaceUpdate {
-        provider: String,
-        id: String,
-        cursor: u64,
-        reset: bool,
-        blocks: Vec<SurfaceBlock>,
-        status: SurfaceStatus,
-    },
-    /// A `performSurfaceAction` or `watchSurfaceThread` request could not be completed.
-    SurfaceActionFailed { failure: Failure },
 }
 
 /// How a session takes part. Only one session operates the Mac at a time; the others watch the same display.
@@ -366,30 +334,14 @@ pub enum Failure {
     StillOpen {},
     /// The app couldn't be opened, for the reason the Mac gives.
     OpenFailed { detail: String },
-    /// No surface plugin answers to `provider`.
+    /// No plugin answers to `provider`.
     UnknownProvider { provider: String },
-    /// The surface thread isn't on the Mac any more.
+    /// The thread isn't on the Mac any more.
     ThreadNotFound {},
-    /// The app a surface plugin needs, by its name, isn't installed on the Mac.
+    /// The app a plugin needs, by its name, isn't installed on the Mac.
     AppNotInstalled { app: String },
     /// Anything else, as the Mac or a plugin words it.
     Other { detail: String },
-}
-
-/// What a running surface thread is doing, for its status line. The client words it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
-#[serde(deny_unknown_fields)]
-pub enum SurfaceActivity {
-    /// The agent is working on a prompt and has said nothing yet.
-    Thinking {},
-    /// A tool returned and the agent goes on.
-    Continuing {},
-    /// The first line of the agent's reasoning, in its own words.
-    Reasoning { text: String },
-    /// The agent runs `command`, the first line of a command or a tool's name.
-    Running { command: String },
-    /// The agent changes these files, by name.
-    Editing { files: Vec<String> },
 }
 
 /// Why the client sends nothing of what `captureWanted` asks.
@@ -457,8 +409,6 @@ pub enum HostFeature {
     Audio,
     /// The Mac has the phone's camera among its own, and may send `captureWanted`.
     Camera,
-    /// Structured agent and terminal threads (`fetchSurfaceThreads`, `watchSurfaceThread`, `performSurfaceAction`).
-    Surfaces,
 }
 
 /// A video codec a session may use, as `SessionOptions.videoCodecs` lists them and `sessionReady` names the one chosen.
@@ -496,10 +446,6 @@ pub struct HostInfo {
     /// and `screenUnlocked`, once the session is ready.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locked: Option<MacUser>,
-    /// Installed structured surface providers on this host (such as `["codex"]`), or nil when none is installed.
-    #[uniffi(default = None)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub surface_providers: Option<Vec<String>>,
 }
 
 /// A client's choices for one session. The host always covers its own displays while a session runs.
@@ -727,111 +673,6 @@ pub struct TextInputState {
     pub caret: Option<CgRect>,
 }
 
-/// Lifecycle state of an agent or terminal thread (`Host/Protocol/v1.md`, section 5.3).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
-#[serde(deny_unknown_fields)]
-pub enum SurfaceStatus {
-    Idle {},
-    Running {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        activity: Option<SurfaceActivity>,
-    },
-    AwaitingApproval {
-        id: String,
-        command: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
-    },
-    Completed {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        detail: Option<String>,
-    },
-    Failed {
-        message: String,
-    },
-}
-
-/// Summary of one structured thread (an AI agent conversation or a block-capable terminal tab).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
-#[serde(deny_unknown_fields)]
-pub struct SurfaceThread {
-    /// Plugin identifier, such as `"codex"`, `"claude"`, `"warp"`, or `"terminal"`.
-    pub provider: String,
-    /// Provider-scoped thread identifier.
-    pub id: String,
-    pub title: String,
-    #[uniffi(default = None)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<String>,
-    /// Unix epoch seconds of the most recent update.
-    pub updated_at: i64,
-    pub status: SurfaceStatus,
-    /// Bundle path of the owning desktop app, keyed like `LauncherApp.path` so `appIcon` blobs apply directly.
-    #[uniffi(default = None)]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub app_path: Option<String>,
-}
-
-/// One structured turn item inside a thread. A later block with the same `id` replaces the earlier one in place.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
-#[serde(deny_unknown_fields)]
-pub struct SurfaceBlock {
-    pub id: String,
-    pub body: SurfaceBlockBody,
-}
-
-/// Content variants shared across coding agents and block-based terminals.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
-#[serde(deny_unknown_fields)]
-pub enum SurfaceBlockBody {
-    /// User prompt or submitted shell command line.
-    Input {
-        text: String,
-    },
-    /// Assistant prose / Markdown reply.
-    Markdown {
-        text: String,
-    },
-    /// Collapsible reasoning summary.
-    Thought {
-        text: String,
-    },
-    /// Tool execution or terminal command block.
-    Command {
-        command: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        cwd: Option<String>,
-        output: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        exit_code: Option<i32>,
-        is_running: bool,
-    },
-    /// A change to files, by their names, and its unified diff text. The client words the summary.
-    Patch {
-        files: Vec<String>,
-        diff: String,
-    },
-}
-
-/// Discrete client → host action on a structured surface.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
-#[serde(deny_unknown_fields)]
-pub enum SurfaceAction {
-    Send {
-        text: String,
-    },
-    Create {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        cwd: Option<String>,
-        text: String,
-    },
-    Approve {
-        approval_id: String,
-        allow: bool,
-    },
-    Interrupt {},
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -939,20 +780,6 @@ mod tests {
             ControlRequest::FetchDockMenu { path: "/Applications/Safari.app".into() },
             ControlRequest::PressDockMenuItem { path: "/Applications/Safari.app".into(), item: path(&[7, 0]) },
             ControlRequest::SetTouchBarValue { pid: 501, path: path(&[0, 2]), value: 0.5 },
-            ControlRequest::FetchSurfaceThreads { provider: None },
-            ControlRequest::FetchSurfaceThreads { provider: Some("codex".into()) },
-            ControlRequest::WatchSurfaceThread { provider: "codex".into(), id: "thr_1".into(), cursor: 128 },
-            ControlRequest::UnwatchSurfaceThread { provider: "codex".into(), id: "thr_1".into() },
-            ControlRequest::PerformSurfaceAction {
-                provider: "codex".into(),
-                id: Some("thr_1".into()),
-                action: SurfaceAction::Send { text: "fix it".into() },
-            },
-            ControlRequest::PerformSurfaceAction {
-                provider: "codex".into(),
-                id: None,
-                action: SurfaceAction::Interrupt {},
-            },
         ]
     }
 
@@ -973,7 +800,6 @@ mod tests {
                     features: vec![HostFeature::Launcher, HostFeature::MenuBar, HostFeature::TouchBar, HostFeature::TextInput, HostFeature::Unlock, HostFeature::Audio, HostFeature::Camera],
                     controller: Some("iPad".into()),
                     locked: Some(user()),
-                    surface_providers: Some(vec!["codex".into()]),
                 },
             },
             ControlResponse::PairingRequired {},
@@ -1085,38 +911,6 @@ mod tests {
             },
             ControlResponse::CloseButton { rect: Some(rect()) },
             ControlResponse::CloseButton { rect: None },
-            ControlResponse::SurfaceThreads {
-                threads: vec![SurfaceThread {
-                    provider: "codex".into(),
-                    id: "thr_1".into(),
-                    title: "Fix build".into(),
-                    cwd: Some("/tmp".into()),
-                    updated_at: 1_700_000_000,
-                    status: SurfaceStatus::Running { activity: Some(SurfaceActivity::Running { command: "cargo test".into() }) },
-                    app_path: Some("/Applications/ChatGPT.app".into()),
-                }],
-            },
-            ControlResponse::SurfaceUpdate {
-                provider: "codex".into(),
-                id: "thr_1".into(),
-                cursor: 512,
-                reset: false,
-                blocks: vec![
-                    SurfaceBlock { id: "b1".into(), body: SurfaceBlockBody::Input { text: "hi".into() } },
-                    SurfaceBlock {
-                        id: "b2".into(),
-                        body: SurfaceBlockBody::Command {
-                            command: "swift test".into(),
-                            cwd: None,
-                            output: "ok".into(),
-                            exit_code: Some(0),
-                            is_running: false,
-                        },
-                    },
-                ],
-                status: SurfaceStatus::Completed { detail: None },
-            },
-            ControlResponse::SurfaceActionFailed { failure: Failure::AppNotInstalled { app: "Codex".into() } },
         ]
     }
 

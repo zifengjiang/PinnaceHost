@@ -241,10 +241,6 @@ private func cbor(_ response: ControlResponse) -> [UInt8] { Array(response.encod
     hdr: false, maxFps: nil, fitsContent: false, videoCodecs: [.h264], audioCodecs: [.opus], audio: false
   ), role: .control).phases == [.admitted])
   #expect(ControlRequest.fetchPreview.phases == [.admitted, .session])
-  #expect(ControlRequest.fetchSurfaceThreads(provider: nil).phases == [.admitted, .session])
-  #expect(ControlRequest.watchSurfaceThread(provider: "codex", id: "1", cursor: 0).phases == [.admitted, .session])
-  #expect(ControlRequest.unwatchSurfaceThread(provider: "codex", id: "1").phases == [.admitted, .session])
-  #expect(ControlRequest.performSurfaceAction(provider: "codex", id: nil, action: .interrupt).phases == [.admitted, .session])
   #expect(ControlRequest.resizeDisplay(DisplaySize(width: 1, height: 1)).phases == [.session])
   #expect(ControlRequest.unlock(password: "pw").phases == [.session])
   #expect(ControlRequest.setAudio(on: true).phases == [.session])

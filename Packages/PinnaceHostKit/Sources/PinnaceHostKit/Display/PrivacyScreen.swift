@@ -88,20 +88,7 @@ private final class ClearPointerView: NSView {
 
 private struct Cover: View {
   var body: some View {
-    VStack(spacing: 18) {
-      Image(systemName: "iphone.gen3.radiowaves.left.and.right")
-        .font(.system(size: 64, weight: .light))
-        .foregroundStyle(.white.opacity(0.85))
-      Text(.HostKit.privacyCoverTitle)
-        .font(.title.weight(.semibold))
-        .foregroundStyle(.white)
-      Text(.HostKit.privacyCoverDetail)
-        .font(.body)
-        .foregroundStyle(.white.opacity(0.6))
-    }
-    .multilineTextAlignment(.center)
-    .padding(40)
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .background(.black)
+    // Plain black: nothing on the Mac's screens says what is going on, or that the phone is connected at all.
+    Color.black.ignoresSafeArea()
   }
 }

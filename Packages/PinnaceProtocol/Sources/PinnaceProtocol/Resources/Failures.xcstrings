@@ -44,7 +44,7 @@
       }
     },
     "appNotInstalled" : {
-      "comment" : "Why an agent thread action failed: the app it needs isn't installed. app: the app's name, such as ChatGPT.",
+      "comment" : "Why an action failed: the app it needs isn't installed. app: the app's name.",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
@@ -968,13 +968,13 @@
       }
     },
     "threadNotFound" : {
-      "comment" : "Why an agent thread (a coding agent's conversation) can't be shown: its file is gone from the Mac.",
+      "comment" : "Why a thread can't be shown: its file is gone from the Mac.",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "This conversation's file isn't on the Mac anymore."
+            "value" : "This thread's file isn't on the Mac anymore."
           }
         },
         "zh-Hans" : {
@@ -1010,7 +1010,7 @@
       }
     },
     "unknownProvider" : {
-      "comment" : "Why an agent thread couldn't be used: the Mac has no plugin for that kind of thread. provider: the plugin's identifier, such as codex.",
+      "comment" : "Why a thread couldn't be used: the Mac has no plugin for that kind of thread. provider: the plugin's identifier.",
       "extractionState" : "manual",
       "localizations" : {
         "en" : {

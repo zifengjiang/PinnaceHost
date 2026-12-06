@@ -25,7 +25,6 @@ final class HostModel {
   /// Displays ColorSync keeps that aren't connected, once there are enough to make apps hang coming forward; else 0.
   private(set) var disconnectedDisplays = 0
   private let launcher = AppLauncher()
-  private let surfaces = SurfaceHub()
   private let privacyScreen = PrivacyScreen()
   private let pointer = StagePointer()
   private var keys = KeyInjector()
@@ -291,7 +290,6 @@ final class HostModel {
   /// Once the last session ends, gives the Mac back at once, then puts back the windows shown, and keeps the stage
   /// `spareTime` for the phone to come back to.
   func endSession(id: UUID) async {
-    await surfaces.endSession(id)
     guard viewers.removeValue(forKey: id) != nil else {
       startingSessions.remove(id)
       return
@@ -367,9 +365,6 @@ final class HostModel {
     case .leaveTextInput, .openApp, .showWindow, .closeWindow, .pressMenuItem, .pressTouchBarItem, .setTouchBarValue,
       .unlock, .fetchDockMenu, .pressDockMenuItem:
       guard id == controller else { return }
-    case .performSurfaceAction:
-      // Headless admitted connections act directly; in a display session only the operating phone acts.
-      if viewers[id] != nil { guard id == controller else { return } }
     case .takeControl:
       return takeControl(for: id)
     default:
@@ -433,30 +428,6 @@ final class HostModel {
       await frontApp.pressTouchBarItem(at: path, in: processIdentifier, reply: reply)
     case .setTouchBarValue(let processIdentifier, let path, let value):
       await frontApp.setTouchBarValue(value, at: path, in: processIdentifier, reply: reply)
-    case .fetchSurfaceThreads(let provider):
-      let threads = await surfaces.threads(provider: provider)
-      reply(.surfaceThreads(threads: threads))
-      let iconPaths = Array(Set(threads.compactMap(\.appPath)))
-      if !iconPaths.isEmpty {
-        await launcher.icons(iconPaths) { reply.blob(.appIcon(path: $0, png: $1)) }
-      }
-    case .watchSurfaceThread(let provider, let threadID, _):
-      await surfaces.watch(
-        sessionID: id, provider: provider, id: threadID,
-        send: reply.control,
-        broadcastThreads: { [weak self] threads in
-          Task { @MainActor [weak self] in self?.relayServer?.broadcastAdmitted(.surfaceThreads(threads: threads)) }
-        }
-      )
-    case .unwatchSurfaceThread(let provider, let threadID):
-      await surfaces.unwatch(sessionID: id, provider: provider, id: threadID)
-    case .performSurfaceAction(let provider, let threadID, let action):
-      do {
-        try await surfaces.perform(action, provider: provider, id: threadID)
-        reply(.surfaceThreads(threads: await surfaces.threads()))
-      } catch {
-        reply(.surfaceActionFailed(failure: Failure(error)))
-      }
     default:
       guard let response = await frontApp.menuResponse(to: request) else { return }
       reply(response)
@@ -490,13 +461,11 @@ final class HostModel {
       capabilities: { [weak self] key in
         // A device coming back, as after a dropped connection, takes over from itself without being asked.
         let operating = self?.controller.flatMap { self?.viewers[$0] }
-        let installed = await self?.surfaces.installedProviders() ?? []
         return HostInfo(
           computerName: LocalMac.name, platform: .macos,
-          features: [.launcher, .menuBar, .touchBar, .textInput, .unlock, .audio, .camera, .surfaces],
+          features: [.launcher, .menuBar, .touchBar, .textInput, .unlock, .audio, .camera],
           controller: operating?.key == key ? nil : operating?.name,
-          locked: ScreenLock.isLocked ? await LocalMac.user() : nil,
-          surfaceProviders: installed.isEmpty ? nil : installed
+          locked: ScreenLock.isLocked ? await LocalMac.user() : nil
         )
       },
       onBeginSession: { [weak self] id, options, role, key in

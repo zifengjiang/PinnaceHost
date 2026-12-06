@@ -51,12 +51,14 @@ nonisolated enum LocalMac {
     (SCDynamicStoreCopyLocalHostName(nil) as String?).map { $0 + ".local" }
   }
 
-  /// Where phones on this Mac's network reach it, as they list it from iCloud and the Cloudflare mailbox: its local
-  /// name, which follows it as its IP address changes, then the IP addresses the person kept, for a network that
-  /// doesn't resolve local names. Three at most, as many as a phone keeps.
+  /// Where phones on this Mac's network reach it, as they list it from iCloud and the Cloudflare mailbox: the IP
+  /// addresses the person kept, the tailnet's first, then its local name, which follows it as its IP address changes
+  /// and which a network that doesn't resolve local names does without. Three at most, as many as a phone keeps.
   static var addresses: [String] {
+    // Tailnet addresses first, as they are what a phone outside this network reaches the Mac at; the local name is
+    // the fallback. Three at most, as many as a phone keeps.
     let hidden = hiddenIPs
-    return Array(((localName.map { [$0] } ?? []) + ips.filter { !hidden.contains($0) }).prefix(3))
+    return Array((ips.filter { !hidden.contains($0) } + (localName.map { [$0] } ?? [])).prefix(3))
   }
 
   /// IP addresses the person chose in setup not to give phones, such as a VPN's. Kept as those left out, so an address
@@ -66,8 +68,19 @@ nonisolated enum LocalMac {
     set { UserDefaults.standard.set(newValue.sorted(), forKey: "hiddenAddresses") }
   }
 
-  /// The IPv4 addresses of this Mac's Wi-Fi and Ethernet.
-  static var ips: [String] {
+  /// The tailnet IPv4 addresses on utun interfaces (100.64.0.0/10), which a phone on the same tailnet reaches this Mac
+  /// at from any network, without a relay or a hole in a carrier's NAT.
+  static var tailnetIPs: [String] {
+    ips(on: { $0.hasPrefix("utun") }).filter { ip in
+      let parts = ip.split(separator: ".").compactMap { Int($0) }
+      return parts.count == 4 && parts[0] == 100 && (64...127).contains(parts[1])
+    }
+  }
+
+  /// The IPv4 addresses of this Mac's Wi-Fi and Ethernet, and its tailnet's on utun, the tailnet's first.
+  static var ips: [String] { tailnetIPs + ips(on: { $0.hasPrefix("en") }) }
+
+  private static func ips(on names: (String) -> Bool) -> [String] {
     var first: UnsafeMutablePointer<ifaddrs>?
     guard getifaddrs(&first) == 0 else { return [] }
     defer { freeifaddrs(first) }
@@ -76,7 +89,7 @@ nonisolated enum LocalMac {
       let flags = Int32(interface.ifa_flags)
       guard let address = interface.ifa_addr, address.pointee.sa_family == UInt8(AF_INET),
             flags & IFF_UP != 0, flags & IFF_RUNNING != 0, flags & IFF_LOOPBACK == 0,
-            String(cString: interface.ifa_name).hasPrefix("en")
+            names(String(cString: interface.ifa_name))
       else { return nil }
       var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
       guard getnameinfo(address, socklen_t(address.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0
