@@ -51,6 +51,8 @@ final class HostModel {
   /// connection.
   private var spareDisplay: VirtualDisplay?
   private var spareRelease: Task<Void, Never>?
+  @ObservationIgnored private var privacyPreviewTask: Task<Void, Never>?
+  @ObservationIgnored private var isPreviewingPrivacyScreen = false
   /// Where the Mac's pointer was when the first session began, for it to go back to when the last one ends.
   private var pointerHome: CGPoint?
   /// Whether the screen was locked when the first session began, so it is locked again when the last one ends.
@@ -344,10 +346,29 @@ final class HostModel {
 
   private static let spareTime = Duration.seconds(5)
 
+  /// Briefly shows the privacy screen over all local displays so the user can verify its appearance, then restores
+  /// normal state without disturbing any active remote session.
+  func previewPrivacyScreen(for duration: Duration = .seconds(3)) {
+    privacyPreviewTask?.cancel()
+    isPreviewingPrivacyScreen = true
+    applyPrivacyScreen()
+    privacyPreviewTask = Task { [weak self] in
+      try? await Task.sleep(for: duration)
+      guard !Task.isCancelled, let self else { return }
+      self.isPreviewingPrivacyScreen = false
+      self.privacyPreviewTask = nil
+      self.applyPrivacyScreen()
+    }
+  }
+
   /// Covers the Mac's own displays, the pointer clear over them, while any session runs.
   private func applyPrivacyScreen() {
     guard !viewers.isEmpty else {
-      privacyScreen.uncover()
+      if isPreviewingPrivacyScreen {
+        privacyScreen.cover(keeping: [])
+      } else {
+        privacyScreen.uncover()
+      }
       keyboardLayout?.release()
       keyboardLayout = nil
       dock?.release()

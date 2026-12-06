@@ -25,5 +25,15 @@ struct PinnaceHostApp: App {
     .windowStyle(.hiddenTitleBar)
     .restorationBehavior(.disabled)
     .defaultLaunchBehavior(setupFinished && !setupResumes ? .suppressed : .presented)
+    .commands {
+      CommandGroup(after: .appInfo) {
+        Divider()
+        Button {
+          delegate.previewPrivacyScreen()
+        } label: {
+          Text(.Panel.previewPrivacyScreen)
+        }
+      }
+    }
   }
 }

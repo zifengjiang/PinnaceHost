@@ -1,5 +1,14 @@
 import AppKit
+import Foundation
 import SwiftUI
+
+/// Visual style of the cover placed over the Mac's own displays during a remote session.
+public enum PrivacyCoverStyle: String, CaseIterable, Sendable {
+  public static let storageKey = "host.privacyCover.style"
+
+  case plain
+  case message
+}
 
 /// Covers the Mac's own displays while a phone uses it, so no one at the Mac sees the session: a window above
 /// everything, the menu bar and the Dock included, on every display but the phone's, saying what is going on.
@@ -86,22 +95,42 @@ private final class ClearPointerView: NSView {
   override func mouseMoved(with event: NSEvent) { Self.clear.set() }
 }
 
-private struct Cover: View {
-  var body: some View {
-    VStack(spacing: 18) {
-      Image(systemName: "iphone.gen3.radiowaves.left.and.right")
-        .font(.system(size: 64, weight: .light))
-        .foregroundStyle(.white.opacity(0.85))
-      Text(.HostKit.privacyCoverTitle)
-        .font(.title.weight(.semibold))
-        .foregroundStyle(.white)
-      Text(.HostKit.privacyCoverDetail)
-        .font(.body)
-        .foregroundStyle(.white.opacity(0.6))
+struct Cover: View {
+  @AppStorage(PrivacyCoverStyle.storageKey) private var storedStyle: PrivacyCoverStyle = .plain
+  private let overrideStyle: PrivacyCoverStyle?
+
+  init(style: PrivacyCoverStyle? = nil, store: UserDefaults? = nil) {
+    overrideStyle = style
+    if let store {
+      _storedStyle = AppStorage(wrappedValue: .plain, PrivacyCoverStyle.storageKey, store: store)
     }
-    .multilineTextAlignment(.center)
-    .padding(40)
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .background(.black)
+  }
+
+  private var effectiveStyle: PrivacyCoverStyle {
+    overrideStyle ?? storedStyle
+  }
+
+  var body: some View {
+    switch effectiveStyle {
+    case .plain:
+      Color.black
+        .ignoresSafeArea()
+    case .message:
+      VStack(spacing: 18) {
+        Image(systemName: "iphone.gen3.radiowaves.left.and.right")
+          .font(.system(size: 64, weight: .light))
+          .foregroundStyle(.white.opacity(0.85))
+        Text(.HostKit.privacyCoverTitle)
+          .font(.title.weight(.semibold))
+          .foregroundStyle(.white)
+        Text(.HostKit.privacyCoverDetail)
+          .font(.body)
+          .foregroundStyle(.white.opacity(0.6))
+      }
+      .multilineTextAlignment(.center)
+      .padding(40)
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+      .background(.black)
+    }
   }
 }

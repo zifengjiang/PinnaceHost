@@ -22,6 +22,11 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate {
     NSApplication.shared.registerForRemoteNotifications()
   }
 
+  func previewPrivacyScreen() {
+    statusBar?.closePopover()
+    model.previewPrivacyScreen()
+  }
+
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
     false
   }

@@ -1,4 +1,5 @@
 import AppKit
+import Foundation
 import Observation
 import SwiftUI
 
@@ -17,7 +18,12 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     super.init()
 
     let hosting = NSHostingController(
-      rootView: HostPanel(model: model, permissions: permissions, updater: updater)
+      rootView: HostPanel(
+        model: model,
+        permissions: permissions,
+        updater: updater,
+        onPreviewPrivacyScreen: { [weak self] in self?.previewPrivacyScreen() }
+      )
     )
     hosting.sizingOptions = [.preferredContentSize]
 
@@ -29,11 +35,58 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     if let button = statusItem.button {
       button.target = self
       button.action = #selector(togglePopover(_:))
+      button.sendAction(on: [.leftMouseUp, .rightMouseUp])
     }
     observeStatus()
   }
 
+  func closePopover() {
+    guard popover.isShown else { return }
+    popover.animates = true
+    popover.performClose(nil)
+  }
+
+  private func previewPrivacyScreen() {
+    closePopover()
+    model.previewPrivacyScreen()
+  }
+
+  @objc private func previewPrivacyScreenItem(_ sender: AnyObject?) {
+    previewPrivacyScreen()
+  }
+
+  @objc private func quitItem(_ sender: AnyObject?) {
+    NSApp.terminate(sender)
+  }
+
+  private func showContextMenu(from button: NSStatusBarButton) {
+    closePopover()
+    let menu = NSMenu()
+    let preview = NSMenuItem(
+      title: String(localized: .Panel.previewPrivacyScreen),
+      action: #selector(previewPrivacyScreenItem(_:)),
+      keyEquivalent: ""
+    )
+    preview.target = self
+    menu.addItem(preview)
+    menu.addItem(.separator())
+    let quit = NSMenuItem(
+      title: String(localized: .Panel.quit),
+      action: #selector(quitItem(_:)),
+      keyEquivalent: "q"
+    )
+    quit.target = self
+    menu.addItem(quit)
+    menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.maxY + 4), in: button)
+  }
+
   @objc private func togglePopover(_ sender: AnyObject?) {
+    if let button = statusItem.button,
+       let event = NSApp.currentEvent,
+       event.type == .rightMouseUp || event.modifierFlags.contains(.control) {
+      showContextMenu(from: button)
+      return
+    }
     if popover.isShown {
       popover.animates = true
       popover.performClose(sender)

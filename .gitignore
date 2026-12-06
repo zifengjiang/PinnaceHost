@@ -36,3 +36,6 @@ AuthKey_*.p8
 # Editors
 .vscode/
 .idea/
+
+# Local verification screenshots
+shots/

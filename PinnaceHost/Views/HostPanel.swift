@@ -1,5 +1,6 @@
 import AppKit
 import PinnaceCore
+import PinnaceHostKit
 import PinnaceProtocol
 import SwiftUI
 
@@ -26,7 +27,9 @@ struct HostPanel: View {
   let model: HostModel
   let permissions: HostPermissions
   let updater: HostUpdater
+  var onPreviewPrivacyScreen: () -> Void = {}
 
+  @AppStorage(PrivacyCoverStyle.storageKey) private var privacyCoverStyle: PrivacyCoverStyle = .plain
   @State private var tab = Tab.connections
   @State private var didSetInitialTab = false
   @State private var expanded: Channel?
@@ -531,6 +534,10 @@ struct HostPanel: View {
 
           Divider()
 
+          privacyCoverSettingRow
+
+          Divider()
+
           updateSettingRow
         }
       }
@@ -618,6 +625,25 @@ struct HostPanel: View {
     }
     .padding(.horizontal, 11)
     .padding(.vertical, 7)
+    .frame(minHeight: 36)
+  }
+
+  private var privacyCoverSettingRow: some View {
+    HStack(spacing: 8) {
+      Text(.Panel.privacyScreenStyle)
+        .font(.system(size: 12.5))
+      Spacer()
+      Picker("", selection: $privacyCoverStyle) {
+        Text(.Panel.privacyScreenPlain).tag(PrivacyCoverStyle.plain)
+        Text(.Panel.privacyScreenMessage).tag(PrivacyCoverStyle.message)
+      }
+      .labelsHidden()
+      .pickerStyle(.menu)
+      .controlSize(.small)
+      .fixedSize()
+      RowActionButton(symbol: "eye", tooltip: .Panel.previewPrivacyScreen, action: onPreviewPrivacyScreen)
+    }
+    .padding(.horizontal, 11)
     .frame(minHeight: 36)
   }
 
