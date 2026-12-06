@@ -55,8 +55,17 @@ nonisolated enum LocalMac {
   /// name, which follows it as its IP address changes, then the IP addresses the person kept, for a network that
   /// doesn't resolve local names. Three at most, as many as a phone keeps.
   static var addresses: [String] {
-    let hidden = hiddenIPs
-    return Array(((localName.map { [$0] } ?? []) + ips.filter { !hidden.contains($0) }).prefix(3))
+    // tailnet 地址排在最前（外面连的时候它最可能通），局域网名兜底；三个上限照旧。
+    Array((ips.filter { !hiddenIPs.contains($0) } + (localName.map { [$0] } ?? [])).prefix(3))
+  }
+
+  /// The tailnet IPv4 addresses on utun interfaces (100.64.0.0/10), which a phone signed in to the same tailnet
+  /// reaches this Mac at from any network, without a relay or a hole in a carrier's NAT.
+  static var tailnetIPs: [String] {
+    ips(on: { $0.hasPrefix("utun") }).filter { ip in
+      let parts = ip.split(separator: ".").compactMap { Int($0) }
+      return parts.count == 4 && parts[0] == 100 && (64...127).contains(parts[1])
+    }
   }
 
   /// IP addresses the person chose in setup not to give phones, such as a VPN's. Kept as those left out, so an address
@@ -67,7 +76,11 @@ nonisolated enum LocalMac {
   }
 
   /// The IPv4 addresses of this Mac's Wi-Fi and Ethernet.
-  static var ips: [String] {
+  /// Everything a phone could try, tailnet first: the address list in `HostPanel` shows them as checkboxes, so
+  /// unticking the tailnet one on a Mac whose office network can't do P2P turns that path off.
+  static var ips: [String] { tailnetIPs + ips(on: { $0.hasPrefix("en") }) }
+
+  private static func ips(on names: (String) -> Bool) -> [String] {
     var first: UnsafeMutablePointer<ifaddrs>?
     guard getifaddrs(&first) == 0 else { return [] }
     defer { freeifaddrs(first) }
@@ -76,7 +89,7 @@ nonisolated enum LocalMac {
       let flags = Int32(interface.ifa_flags)
       guard let address = interface.ifa_addr, address.pointee.sa_family == UInt8(AF_INET),
             flags & IFF_UP != 0, flags & IFF_RUNNING != 0, flags & IFF_LOOPBACK == 0,
-            String(cString: interface.ifa_name).hasPrefix("en")
+            names(String(cString: interface.ifa_name))
       else { return nil }
       var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
       guard getnameinfo(address, socklen_t(address.pointee.sa_len), &host, socklen_t(host.count), nil, 0, NI_NUMERICHOST) == 0
