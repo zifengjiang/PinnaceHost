@@ -97,6 +97,7 @@ pub enum Request {
         path: Vec<u32>,
         value: f64,
     },
+    SubscribeWindowSettled {},
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -202,6 +203,11 @@ pub enum Response {
     DockMenu {
         path: String,
         items: Vec<MenuItem>,
+    },
+    WindowSettled {
+        id: u32,
+        width: u32,
+        height: u32,
     },
 }
 
@@ -626,6 +632,7 @@ mod tests {
             Request::FetchDockMenu { path: "/Applications/Safari.app".into() },
             Request::PressDockMenuItem { path: "/Applications/Safari.app".into(), item: vec![7, 0] },
             Request::SetTouchBarValue { pid: 501, path: vec![0, 2], value: 0.5 },
+            Request::SubscribeWindowSettled {},
         ]
     }
 
@@ -751,6 +758,7 @@ mod tests {
                 path: "/Applications/Safari.app".into(),
                 items: vec![MenuItem { title: "Quit".into(), is_enabled: true, mark: None, shortcut: None, submenu: None }],
             },
+            Response::WindowSettled { id: 4242, width: 1180, height: 2556 },
         ]
     }
 

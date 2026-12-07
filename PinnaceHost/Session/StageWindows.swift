@@ -18,6 +18,10 @@ final class StageWindows {
   private let onDisplayChanged: () -> Void
   /// A window was put on the stage, and the input focus may be on the stage with it.
   private let onPlaced: () -> Void
+  /// Clears any in-flight window-settle watch when a new launch, `awaitingWindow`, resize, or close begins.
+  private let onTargetPending: () -> Void
+  /// Starts window-settle sampling for the window now placed on the stage.
+  private let onTargetWindow: (CGWindowID) -> Void
 
   /// Where the window last put on the stage came from.
   private var placement: WindowPlacement?
@@ -49,16 +53,25 @@ final class StageWindows {
 
   init(
     stage: @escaping () -> VirtualDisplay?, tellController: @escaping (ControlResponse) -> Void,
-    onDisplayChanged: @escaping () -> Void, onPlaced: @escaping () -> Void
+    onDisplayChanged: @escaping () -> Void, onPlaced: @escaping () -> Void,
+    onTargetPending: @escaping () -> Void = {}, onTargetWindow: @escaping (CGWindowID) -> Void = { _ in }
   ) {
     self.stage = stage
     self.tellController = tellController
     self.onDisplayChanged = onDisplayChanged
     self.onPlaced = onPlaced
+    self.onTargetPending = onTargetPending
+    self.onTargetWindow = onTargetWindow
   }
 
   /// Whether the stage shows a window.
   var showsWindow: Bool { placement != nil }
+
+  /// The `CGWindowID` of the window currently placed on the stage, when one is tracked.
+  var currentWindowID: CGWindowID? {
+    guard let id = placement?.windowID, id != 0 else { return nil }
+    return id
+  }
 
   /// Opens the app at `path` and puts its window on the stage, replying `launched` or `launchFailed`.
   func open(appAt path: String, reply: (ControlResponse) -> Void) async {
@@ -79,6 +92,7 @@ final class StageWindows {
   /// resumes: a new one, or one of that app's.
   func pressDockMenuItem(_ item: [Int], ofAppAt path: String, reply: (ControlResponse) -> Void) async {
     cancelFollow(uncover: false)
+    onTargetPending()
     launching += 1
     defer { launching -= 1 }
     let windowsBefore = WindowServer.windowIDs()
@@ -108,6 +122,7 @@ final class StageWindows {
   /// Stops post-launch settling and clears earlier room overrides before the stage itself changes size, so window events
   /// emitted mid-resize don't race against the new geometry.
   func stageWillResize() {
+    onTargetPending()
     settling?.cancel()
     settling = nil
     extraRoom = .zero
@@ -131,6 +146,7 @@ final class StageWindows {
 
   /// The last session ended and the stage is no longer shown.
   func stageClosed() {
+    onTargetPending()
     cancelFollow(uncover: false)
     windowsAtPlacement = nil
     settling?.cancel()
@@ -141,6 +157,7 @@ final class StageWindows {
 
   /// Puts every window shown on the stage back where it came from, off `stageBounds`, and returns how many.
   func restoreAll(offStage stageBounds: CGRect) async -> Int {
+    onTargetPending()
     cancelFollow(uncover: false)
     let placed = [placement].compactMap { $0 } + kept
     placement = nil
@@ -160,6 +177,7 @@ final class StageWindows {
     _ body: (@escaping AppLauncher.WindowArea) async throws(LaunchError) -> WindowPlacement
   ) async {
     cancelFollow(uncover: false)
+    onTargetPending()
     launching += 1
     defer { launching -= 1 }
     let start = ContinuousClock.now
@@ -191,6 +209,8 @@ final class StageWindows {
       // room gets it after: its app is often too busy right after the move to be asked again for seconds.
       reply(.launched)
       step("launched sent")
+      let targetID = (placement ?? placed).windowID
+      if targetID != 0 { onTargetWindow(targetID) }
       settle()
       // An input focused before the window came over is now on the phone's display, though focus never moved.
       onPlaced()
@@ -209,6 +229,7 @@ final class StageWindows {
     placementWatch = Task {
       for await event in WindowServer.events(watching: [windowID]) where event == .closed(windowID) {
         guard placement?.windowID == windowID else { return }
+        onTargetPending()
         placement = nil
         windowsAtPlacement = nil
         await resumeUnderlyingWindow()
@@ -324,6 +345,7 @@ final class StageWindows {
   /// existing focused window (such as Safari opening a new tab) comes over after `350 ms` if no new window opens first.
   private func awaitWindow(of app: NSRunningApplication, replacing shownID: CGWindowID) async {
     let pid = app.processIdentifier
+    onTargetPending()
     tellController(.awaitingWindow(appName: app.localizedName ?? ""))
     let start = ContinuousClock.now
     var reusableSince: ContinuousClock.Instant?

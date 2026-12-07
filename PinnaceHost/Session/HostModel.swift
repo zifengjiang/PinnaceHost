@@ -33,6 +33,8 @@ final class HostModel {
   private var stage: VirtualDisplay?
   /// The windows shown on the stage.
   @ObservationIgnored private var windows: StageWindows!
+  /// Tracks target windows on a background queue and sends `windowSettled` to subscribed connections.
+  @ObservationIgnored private var windowSettler: WindowSettler!
   /// The frontmost app's menu bar, Touch Bar and text input, for the phones.
   @ObservationIgnored private var frontApp: FrontAppFeed!
   /// Makes `stage` while sessions begin without one; they all wait for it.
@@ -76,6 +78,11 @@ final class HostModel {
   init() {
     trust = DeviceIdentity.load(tag: (Bundle.main.bundleIdentifier ?? "PinnaceHost") + ".identity")
       .map(DeviceTrust.init(identity:))
+    windowSettler = WindowSettler { [weak self] response, sessionID in
+      Task { @MainActor [weak self] in
+        self?.relayServer?.send(response, to: sessionID)
+      }
+    }
     windows = StageWindows(
       stage: { [weak self] in self?.stage },
       tellController: { [weak self] in self?.tellController($0) },
@@ -83,7 +90,9 @@ final class HostModel {
         self?.relayServer?.displayChanged()
         self?.frontApp.followFocus()
       },
-      onPlaced: { [weak self] in self?.frontApp.followFocus() }
+      onPlaced: { [weak self] in self?.frontApp.followFocus() },
+      onTargetPending: { [weak self] in self?.windowSettler.cancelCurrentTarget() },
+      onTargetWindow: { [weak self] windowID in self?.windowSettler.watch(windowID: windowID) }
     )
     frontApp = FrontAppFeed(
       stageArea: { [weak self] in self?.stage?.area },
@@ -224,6 +233,7 @@ final class HostModel {
     }
     viewers[id] = (key, trust?.displayName(for: key, fallback: "另一台设备") ?? "另一台设备")
     activeSessionCount = viewers.count
+    windowSettler.setDisplay(id: stage.id, menuBarHeight: stage.menuBarHeight)
     // Told to the others now, and to this one with `sessionReady`.
     if role == .control { takeControl(for: id) }
     applyPrivacyScreen()
@@ -275,6 +285,9 @@ final class HostModel {
       guard pendingResize == nil else { continue }
       await windows.stageResized()
       relayServer?.displayResized(to: stage.geometry)
+      if let windowID = windows.currentWindowID {
+        windowSettler.watch(windowID: windowID)
+      }
       frontApp.followFocus()
     }
   }
@@ -282,6 +295,7 @@ final class HostModel {
   /// Once the last session ends, gives the Mac back at once, then puts back the windows shown, and keeps the stage
   /// `spareTime` for the phone to come back to.
   func endSession(id: UUID) async {
+    windowSettler.unsubscribe(session: id)
     guard viewers.removeValue(forKey: id) != nil else {
       startingSessions.remove(id)
       return
@@ -300,6 +314,7 @@ final class HostModel {
     // Before the cover comes off, so the Mac a phone unlocked is never left open at the desk.
     if relocks, !ScreenLock.isLocked { ScreenLock.lock() }
     self.stage = nil
+    windowSettler.sessionEnded()
     windows.stageClosed()
     keepSpare(stage)
     // Before the window goes back, which takes seconds: the cover takes every click and the pointer stays hidden.
@@ -358,6 +373,8 @@ final class HostModel {
       guard id == controller else { return }
     case .takeControl:
       return takeControl(for: id)
+    case .subscribeWindowSettled:
+      return windowSettler.subscribe(session: id)
     default:
       break
     }

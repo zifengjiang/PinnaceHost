@@ -204,6 +204,7 @@ private struct Vectors: Codable, Equatable {
       .fetchDockMenu(path: "/Applications/Safari.app"),
       .pressDockMenuItem(path: "/Applications/Safari.app", item: [0, 1]),
       .setTouchBarValue(pid: 501, path: [0, 2], value: 0.5),
+      .subscribeWindowSettled,
     ]
     let responses: [ControlResponse] = [
       .sessionReady(display: DisplaySize(width: 1180, height: 2556), videoCodec: .hevc, audioCodec: .aacELD),
@@ -224,6 +225,7 @@ private struct Vectors: Codable, Equatable {
         .buttons([TouchBarButton(path: [0, 0], symbol: "paintpalette", color: 0xFF2600, isSelected: true)]),
         .slider(TouchBarSlider(path: [0, 1], title: "R", value: 0.5, color: 0xFF383C)),
       ]),
+      .windowSettled(id: 4242, width: 1180, height: 2556),
     ]
     let messages = try requests.map { Message(direction: "request", cbor: hex(try CBOREncoder().encode($0))) }
       + responses.map { Message(direction: "response", cbor: hex(try CBOREncoder().encode($0))) }

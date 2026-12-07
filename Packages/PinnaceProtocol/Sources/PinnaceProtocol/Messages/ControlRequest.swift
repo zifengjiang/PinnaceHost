@@ -80,13 +80,16 @@ public enum ControlRequest: Codable, Hashable, Sendable {
   case pressDockMenuItem(path: String, item: [Int])
   /// Sets the continuous value of the Touch Bar slider at `path`.
   case setTouchBarValue(pid: Int32, path: [Int], value: Double)
+  /// Opts this connection in to `windowSettled` responses once `sessionReady` has been sent. Connections that never send
+  /// this request (such as older clients) never receive `windowSettled`.
+  case subscribeWindowSettled
 
   /// A message's key is its case's position, and a field's its position in the case, so new ones go at the end.
   private enum CodingKeys: Int, CodingKey {
     case requestCode, passkeyCommit, passkeyReveal, authenticate, requestPairing, fetchPreview, beginSession, takeControl
     case resizeDisplay, requestKeyframe, setMaxBitrate, setFitsContent, text, leaveTextInput, fetchMenuBar, fetchMenu
     case pressMenuItem, fetchTouchBar, pressTouchBarItem, fetchLauncher, openApp, showWindow, closeWindow, unlock
-    case setAudio, captureFailed, fetchDockMenu, pressDockMenuItem, setTouchBarValue
+    case setAudio, captureFailed, fetchDockMenu, pressDockMenuItem, setTouchBarValue, subscribeWindowSettled
   }
   private enum RequestCodeCodingKeys: Int, CodingKey { case client }
   private enum PasskeyCommitCodingKeys: Int, CodingKey { case round, commitment }
@@ -121,7 +124,7 @@ public enum ControlRequest: Codable, Hashable, Sendable {
     case .takeControl, .resizeDisplay, .requestKeyframe, .setMaxBitrate, .setFitsContent, .text, .leaveTextInput,
       .fetchMenuBar, .fetchMenu, .pressMenuItem, .fetchTouchBar, .pressTouchBarItem, .setTouchBarValue, .fetchLauncher,
       .openApp, .showWindow, .closeWindow, .unlock, .setAudio, .captureFailed,
-      .fetchDockMenu, .pressDockMenuItem: [.session]
+      .fetchDockMenu, .pressDockMenuItem, .subscribeWindowSettled: [.session]
     }
   }
 }

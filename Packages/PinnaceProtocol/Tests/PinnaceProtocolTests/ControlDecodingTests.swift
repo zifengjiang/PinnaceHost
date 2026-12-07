@@ -120,3 +120,24 @@ private let studio: [UInt8] = [0x66, 0x53, 0x74, 0x75, 0x64, 0x69, 0x6F]
   #expect(throws: WireError.malformed(.control)) { try ControlRequest.decode(Data([0xA2, 0x07, 0xA0, 0x09, 0xA0])) }
   #expect(throws: WireError.malformed(.control)) { try ControlRequest.decode(Data([0xA1, 0x07, 0xA0, 0x00])) }
 }
+
+@Test func windowSettledSubscriptionAndResponseVectors() throws {
+  let subscribeBytes = Data([0xA1, 0x18, 0x1D, 0xA0])
+  #expect(try CBOREncoder().encode(ControlRequest.subscribeWindowSettled) == subscribeBytes)
+  #expect(try ControlRequest.decode(subscribeBytes) == .subscribeWindowSettled)
+  #expect(ControlRequest.subscribeWindowSettled.phases == [.session])
+  // Fieldless request rejects any unexpected field in its inner map.
+  #expect(throws: WireError.malformed(.control)) {
+    try ControlRequest.decode(Data([0xA1, 0x18, 0x1D, 0xA1, 0x00, 0xF5]))
+  }
+
+  let settled = ControlResponse.windowSettled(id: 4242, width: 1180, height: 2556)
+  let settledBytes = Data([
+    0xA1, 0x18, 0x22, 0xA3,
+    0x00, 0x19, 0x10, 0x92,
+    0x01, 0x19, 0x04, 0x9C,
+    0x02, 0x19, 0x09, 0xFC,
+  ])
+  #expect(try CBOREncoder().encode(settled) == settledBytes)
+  #expect(try ControlResponse.decode(settledBytes) == settled)
+}

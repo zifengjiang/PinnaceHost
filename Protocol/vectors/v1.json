@@ -162,6 +162,10 @@
       "direction" : "request"
     },
     {
+      "cbor" : "a1181da0",
+      "direction" : "request"
+    },
+    {
       "cbor" : "a109a300a20019049c011909fc01000200",
       "direction" : "response"
     },
@@ -203,6 +207,10 @@
     },
     {
       "cbor" : "a11818a2001901f50182a100a10081a500820000026c7061696e7470616c65747465031a00ff260004f505f5a102a100a50082000101615203fa3f000000041a00ff383c05f5",
+      "direction" : "response"
+    },
+    {
+      "cbor" : "a11822a3001910920119049c021909fc",
       "direction" : "response"
     }
   ],

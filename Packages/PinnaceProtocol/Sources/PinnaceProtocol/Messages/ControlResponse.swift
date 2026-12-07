@@ -84,6 +84,9 @@ public enum ControlResponse: Codable, Hashable, Sendable {
   case requestCameraKeyframe
   /// The menu of the Dock tile of the app at `path`, as a right-click opens it, answering `fetchDockMenu`.
   case dockMenu(path: String, items: [MenuItem])
+  /// Target window `id` (`CGWindowID`) settled on the session's display at `width` by `height` physical pixels; sent
+  /// only to connections that sent `subscribeWindowSettled`.
+  case windowSettled(id: UInt32, width: UInt32, height: UInt32)
 
   /// A message's key is its case's position, and a field's its position in the case, so new ones go at the end.
   private enum CodingKeys: Int, CodingKey {
@@ -91,7 +94,7 @@ public enum ControlResponse: Codable, Hashable, Sendable {
     case authenticationFailed, sessionReady, controller, sessionFailed, display, quality, menuBar, menu, menuFailed
     case launcher, launched, launchFailed, awaitingWindow, noWindowOpened, windowClosed, closeFailed, touchBar
     case touchBarFailed, textInputFocus, textInputMoved, screenLocked, screenUnlocked, unlockFailed
-    case captureWanted, requestCameraKeyframe, dockMenu
+    case captureWanted, requestCameraKeyframe, dockMenu, windowSettled
   }
   private enum HelloCodingKeys: Int, CodingKey { case host }
   private enum PasswordRequiredCodingKeys: Int, CodingKey { case user }
@@ -119,6 +122,7 @@ public enum ControlResponse: Codable, Hashable, Sendable {
   private enum UnlockFailedCodingKeys: Int, CodingKey { case reason }
   private enum CaptureWantedCodingKeys: Int, CodingKey { case camera }
   private enum DockMenuCodingKeys: Int, CodingKey { case path, items }
+  private enum WindowSettledCodingKeys: Int, CodingKey { case id, width, height }
 }
 
 public enum AuthenticationFailure: Int, Codable, Hashable, Sendable {

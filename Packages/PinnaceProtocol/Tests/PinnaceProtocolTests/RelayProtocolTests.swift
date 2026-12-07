@@ -122,6 +122,7 @@ import Testing
     .captureFailed(reason: .off),
     .fetchDockMenu(path: "/Applications/Parallels Desktop.app"),
     .pressDockMenuItem(path: "/Applications/Parallels Desktop.app", item: [7, 0]),
+    .subscribeWindowSettled,
   ]
   for request in requests {
     #expect(try decoder.decode(ControlRequest.self, from: encoder.encode(request)) == request)
@@ -175,6 +176,7 @@ import Testing
     .captureWanted(camera: nil),
     .requestCameraKeyframe,
     .dockMenu(path: "/Applications/Parallels Desktop.app", items: items),
+    .windowSettled(id: 4242, width: 1180, height: 2556),
   ]
   for response in responses {
     #expect(try decoder.decode(ControlResponse.self, from: encoder.encode(response)) == response)
