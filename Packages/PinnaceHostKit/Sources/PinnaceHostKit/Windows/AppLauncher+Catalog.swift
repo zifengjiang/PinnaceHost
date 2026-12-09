@@ -78,6 +78,7 @@ extension AppLauncher {
     let candidates = info.filter { window in
       guard let processIdentifier = window[kCGWindowOwnerPID as String] as? Int32, apps[processIdentifier] != nil,
             window[kCGWindowLayer as String] as? Int == 0,
+            (window[kCGWindowAlpha as String] as? Double ?? 1) > 0,
             let bounds = (window[kCGWindowBounds as String] as? NSDictionary)
               .flatMap({ CGRect(dictionaryRepresentation: $0 as CFDictionary) })
       else { return false }
@@ -88,38 +89,63 @@ extension AppLauncher {
     // that don't answer cost the launcher one timeout between them, not one each.
     let owners = Set(candidates.compactMap { $0[kCGWindowOwnerPID as String] as? Int32 })
       .map { ($0, apps[$0]?.localizedName ?? "pid \($0)") }
-    let titles = await withTaskGroup(of: [(UInt32, String)].self) { group in
+    let (titles, excluded) = await withTaskGroup(of: ([(UInt32, String)], [UInt32]).self) { group in
       owners.forEach { owner in
         group.addTask {
           let start = ContinuousClock.now
           let app = AXUIElementCreateApplication(owner.0)
           // A busy app's titles aren't worth a longer wait: after 1 s its windows are listed without them.
           AXUIElementSetMessagingTimeout(app, 1)
-          // Finder's hidden tabs are listed too, but only as untitled AXUnknown windows.
-          let titles = app.windows
-            .filter { $0.value(kAXSubroleAttribute) as? String != kAXUnknownSubrole }
-            .compactMap { window in window.windowID.map { ($0, window.value(kAXTitleAttribute) as? String ?? "") } }
+          // Finder's hidden tabs (untitled AXUnknown) and attached sheets/system dialogs (e.g. Finder AirDrop) are
+          // excluded explicitly so onscreen CGWindowName doesn't bring them back.
+          var titles: [(UInt32, String)] = []
+          var excluded: [UInt32] = []
+          for window in app.windows {
+            guard let id = window.windowID else { continue }
+            let role = window.value(kAXRoleAttribute) as? String
+            let subrole = window.value(kAXSubroleAttribute) as? String
+            let parentRole = window.element(kAXParentAttribute)?.value(kAXRoleAttribute) as? String
+            if subrole == kAXUnknownSubrole
+              || role == kAXSheetRole || subrole == "AXSheet"
+              || subrole == kAXSystemDialogSubrole
+              || parentRole == kAXWindowRole
+            {
+              excluded.append(id)
+              continue
+            }
+            titles.append((id, window.value(kAXTitleAttribute) as? String ?? ""))
+          }
           let took = ContinuousClock.now - start
           if took > .milliseconds(100) {
             log.notice("Launcher window titles of \(owner.1, privacy: .public): \(titles.count) in \(took, privacy: .public)")
           }
-          return titles
+          return (titles, excluded)
         }
       }
-      return await group.reduce(into: [UInt32: String]()) { titles, found in
-        titles.merge(found, uniquingKeysWith: { first, _ in first })
+      return await group.reduce(into: ([UInt32: String](), Set<UInt32>())) { result, found in
+        result.0.merge(found.0, uniquingKeysWith: { first, _ in first })
+        result.1.formUnion(found.1)
       }
     }
+    // Apps such as WeChat and QQ keep windows ordered out that carry the app's title and show nothing; WeChat tells AX
+    // of no window at all, its main one included.
+    let restorable = WindowServer.restorable(candidates.compactMap { window in
+      window[kCGWindowIsOnscreen as String] as? Bool == true ? nil : window[kCGWindowNumber as String] as? UInt32
+    })
     return candidates.compactMap { window in
       guard let id = window[kCGWindowNumber as String] as? UInt32,
+            !excluded.contains(id),
             let processIdentifier = window[kCGWindowOwnerPID as String] as? Int32,
             let app = apps[processIdentifier],
             let bounds = (window[kCGWindowBounds as String] as? NSDictionary)
               .flatMap({ CGRect(dictionaryRepresentation: $0 as CFDictionary) })
       else { return nil }
       let title = titles[id].flatMap { $0.isEmpty ? nil : $0 } ?? window[kCGWindowName as String] as? String ?? ""
-      // Windows on other Spaces aren't in AX, so they're kept only when Screen Recording gives their title.
-      guard titles[id] != nil || !title.isEmpty else { return nil }
+      // Windows on other Spaces aren't in AX, so they're kept only when Screen Recording gives their title, and when a
+      // person can bring them up. A hidden app's windows are all off screen, so it keeps every titled one.
+      guard titles[id] != nil
+        || !title.isEmpty && (window[kCGWindowIsOnscreen as String] as? Bool == true || restorable.contains(id) || app.isHidden)
+      else { return nil }
       return LauncherWindow(
         id: id,
         pid: processIdentifier,
