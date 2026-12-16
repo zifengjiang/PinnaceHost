@@ -123,6 +123,9 @@ import Testing
     .fetchDockMenu(path: "/Applications/Parallels Desktop.app"),
     .pressDockMenuItem(path: "/Applications/Parallels Desktop.app", item: [7, 0]),
     .subscribeWindowSettled,
+    .subscribeClipboard,
+    .fetchClipboard,
+    .setClipboard(text: "hello"),
   ]
   for request in requests {
     #expect(try decoder.decode(ControlRequest.self, from: encoder.encode(request)) == request)
@@ -177,6 +180,8 @@ import Testing
     .requestCameraKeyframe,
     .dockMenu(path: "/Applications/Parallels Desktop.app", items: items),
     .windowSettled(id: 4242, width: 1180, height: 2556),
+    .clipboard(text: "hello"),
+    .clipboard(text: nil),
   ]
   for response in responses {
     #expect(try decoder.decode(ControlResponse.self, from: encoder.encode(response)) == response)
@@ -320,6 +325,9 @@ import Testing
   #expect(ControlRequest.unlock(password: "pw").phases == [.session])
   #expect(ControlRequest.setAudio(on: true).phases == [.session])
   #expect(ControlRequest.captureFailed(reason: .denied).phases == [.session])
+  #expect(ControlRequest.subscribeClipboard.phases == [.session])
+  #expect(ControlRequest.fetchClipboard.phases == [.session])
+  #expect(ControlRequest.setClipboard(text: "hello").phases == [.session])
 }
 
 @Test func videoPacketRoundTrip() throws {

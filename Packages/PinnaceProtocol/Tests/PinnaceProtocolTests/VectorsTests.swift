@@ -205,6 +205,9 @@ private struct Vectors: Codable, Equatable {
       .pressDockMenuItem(path: "/Applications/Safari.app", item: [0, 1]),
       .setTouchBarValue(pid: 501, path: [0, 2], value: 0.5),
       .subscribeWindowSettled,
+      .subscribeClipboard,
+      .fetchClipboard,
+      .setClipboard(text: "hello"),
     ]
     let responses: [ControlResponse] = [
       .sessionReady(display: DisplaySize(width: 1180, height: 2556), videoCodec: .hevc, audioCodec: .aacELD),
@@ -226,6 +229,8 @@ private struct Vectors: Codable, Equatable {
         .slider(TouchBarSlider(path: [0, 1], title: "R", value: 0.5, color: 0xFF383C)),
       ]),
       .windowSettled(id: 4242, width: 1180, height: 2556),
+      .clipboard(text: "hello"),
+      .clipboard(text: nil),
     ]
     let messages = try requests.map { Message(direction: "request", cbor: hex(try CBOREncoder().encode($0))) }
       + responses.map { Message(direction: "response", cbor: hex(try CBOREncoder().encode($0))) }

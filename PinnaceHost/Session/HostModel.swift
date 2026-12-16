@@ -35,6 +35,8 @@ final class HostModel {
   @ObservationIgnored private var windows: StageWindows!
   /// Tracks target windows on a background queue and sends `windowSettled` to subscribed connections.
   @ObservationIgnored private var windowSettler: WindowSettler!
+  /// Polls the Mac pasteboard for subscribed connections and serves `fetchClipboard` / `setClipboard`.
+  @ObservationIgnored private var clipboardSync: ClipboardSync!
   /// The frontmost app's menu bar, Touch Bar and text input, for the phones.
   @ObservationIgnored private var frontApp: FrontAppFeed!
   /// Makes `stage` while sessions begin without one; they all wait for it.
@@ -79,6 +81,11 @@ final class HostModel {
     trust = DeviceIdentity.load(tag: (Bundle.main.bundleIdentifier ?? "PinnaceHost") + ".identity")
       .map(DeviceTrust.init(identity:))
     windowSettler = WindowSettler { [weak self] response, sessionID in
+      Task { @MainActor [weak self] in
+        self?.relayServer?.send(response, to: sessionID)
+      }
+    }
+    clipboardSync = ClipboardSync { [weak self] response, sessionID in
       Task { @MainActor [weak self] in
         self?.relayServer?.send(response, to: sessionID)
       }
@@ -296,6 +303,7 @@ final class HostModel {
   /// `spareTime` for the phone to come back to.
   func endSession(id: UUID) async {
     windowSettler.unsubscribe(session: id)
+    clipboardSync.unsubscribe(session: id)
     guard viewers.removeValue(forKey: id) != nil else {
       startingSessions.remove(id)
       return
@@ -375,6 +383,12 @@ final class HostModel {
       return takeControl(for: id)
     case .subscribeWindowSettled:
       return windowSettler.subscribe(session: id)
+    case .subscribeClipboard:
+      return clipboardSync.subscribe(session: id)
+    case .fetchClipboard:
+      return reply(.clipboard(text: clipboardSync.currentText()))
+    case .setClipboard(let text):
+      return clipboardSync.write(text: text)
     default:
       break
     }

@@ -141,3 +141,40 @@ private let studio: [UInt8] = [0x66, 0x53, 0x74, 0x75, 0x64, 0x69, 0x6F]
   #expect(try CBOREncoder().encode(settled) == settledBytes)
   #expect(try ControlResponse.decode(settledBytes) == settled)
 }
+
+@Test func clipboardSyncRequestAndResponseVectors() throws {
+  let subscribeBytes = Data([0xA1, 0x18, 0x1E, 0xA0])
+  #expect(try CBOREncoder().encode(ControlRequest.subscribeClipboard) == subscribeBytes)
+  #expect(try ControlRequest.decode(subscribeBytes) == .subscribeClipboard)
+  #expect(ControlRequest.subscribeClipboard.phases == [.session])
+  #expect(throws: WireError.malformed(.control)) {
+    try ControlRequest.decode(Data([0xA1, 0x18, 0x1E, 0xA1, 0x00, 0xF5]))
+  }
+
+  let fetchBytes = Data([0xA1, 0x18, 0x1F, 0xA0])
+  #expect(try CBOREncoder().encode(ControlRequest.fetchClipboard) == fetchBytes)
+  #expect(try ControlRequest.decode(fetchBytes) == .fetchClipboard)
+  #expect(ControlRequest.fetchClipboard.phases == [.session])
+  #expect(throws: WireError.malformed(.control)) {
+    try ControlRequest.decode(Data([0xA1, 0x18, 0x1F, 0xA1, 0x00, 0xF5]))
+  }
+
+  let setReq = ControlRequest.setClipboard(text: "hello")
+  let setBytes = Data([0xA1, 0x18, 0x20, 0xA1, 0x00, 0x65, 0x68, 0x65, 0x6C, 0x6C, 0x6F])
+  #expect(try CBOREncoder().encode(setReq) == setBytes)
+  #expect(try ControlRequest.decode(setBytes) == setReq)
+  #expect(setReq.phases == [.session])
+
+  let clipboardText = ControlResponse.clipboard(text: "hello")
+  let clipboardTextBytes = Data([0xA1, 0x18, 0x23, 0xA1, 0x00, 0x65, 0x68, 0x65, 0x6C, 0x6C, 0x6F])
+  #expect(try CBOREncoder().encode(clipboardText) == clipboardTextBytes)
+  #expect(try ControlResponse.decode(clipboardTextBytes) == clipboardText)
+
+  let clipboardNil = ControlResponse.clipboard(text: nil)
+  let clipboardNilBytes = Data([0xA1, 0x18, 0x23, 0xA0])
+  #expect(try CBOREncoder().encode(clipboardNil) == clipboardNilBytes)
+  #expect(try ControlResponse.decode(clipboardNilBytes) == clipboardNil)
+  #expect(throws: WireError.malformed(.control)) {
+    try ControlResponse.decode(Data([0xA1, 0x18, 0x23, 0xA1, 0x00, 0xF6]))
+  }
+}

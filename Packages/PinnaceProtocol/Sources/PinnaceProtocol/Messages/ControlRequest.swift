@@ -83,6 +83,13 @@ public enum ControlRequest: Codable, Hashable, Sendable {
   /// Opts this connection in to `windowSettled` responses once `sessionReady` has been sent. Connections that never send
   /// this request (such as older clients) never receive `windowSettled`.
   case subscribeWindowSettled
+  /// Opts this connection in to `clipboard` notifications when the host pasteboard's text changes. Connections that
+  /// never send this request (such as older clients) never receive unsolicited `clipboard` messages.
+  case subscribeClipboard
+  /// Asks for the host pasteboard's current text, answered with `clipboard(text:)`.
+  case fetchClipboard
+  /// Writes `text` to the host's general pasteboard.
+  case setClipboard(text: String)
 
   /// A message's key is its case's position, and a field's its position in the case, so new ones go at the end.
   private enum CodingKeys: Int, CodingKey {
@@ -90,6 +97,7 @@ public enum ControlRequest: Codable, Hashable, Sendable {
     case resizeDisplay, requestKeyframe, setMaxBitrate, setFitsContent, text, leaveTextInput, fetchMenuBar, fetchMenu
     case pressMenuItem, fetchTouchBar, pressTouchBarItem, fetchLauncher, openApp, showWindow, closeWindow, unlock
     case setAudio, captureFailed, fetchDockMenu, pressDockMenuItem, setTouchBarValue, subscribeWindowSettled
+    case subscribeClipboard, fetchClipboard, setClipboard
   }
   private enum RequestCodeCodingKeys: Int, CodingKey { case client }
   private enum PasskeyCommitCodingKeys: Int, CodingKey { case round, commitment }
@@ -113,6 +121,7 @@ public enum ControlRequest: Codable, Hashable, Sendable {
   private enum FetchDockMenuCodingKeys: Int, CodingKey { case path }
   private enum PressDockMenuItemCodingKeys: Int, CodingKey { case path, item }
   private enum SetTouchBarValueCodingKeys: Int, CodingKey { case pid, path, value }
+  private enum SetClipboardCodingKeys: Int, CodingKey { case text }
 
   /// The phases this request may be sent in. A request outside them is a protocol violation.
   public var phases: Set<RelayPhase> {
@@ -124,7 +133,8 @@ public enum ControlRequest: Codable, Hashable, Sendable {
     case .takeControl, .resizeDisplay, .requestKeyframe, .setMaxBitrate, .setFitsContent, .text, .leaveTextInput,
       .fetchMenuBar, .fetchMenu, .pressMenuItem, .fetchTouchBar, .pressTouchBarItem, .setTouchBarValue, .fetchLauncher,
       .openApp, .showWindow, .closeWindow, .unlock, .setAudio, .captureFailed,
-      .fetchDockMenu, .pressDockMenuItem, .subscribeWindowSettled: [.session]
+      .fetchDockMenu, .pressDockMenuItem, .subscribeWindowSettled,
+      .subscribeClipboard, .fetchClipboard, .setClipboard: [.session]
     }
   }
 }

@@ -87,6 +87,9 @@ public enum ControlResponse: Codable, Hashable, Sendable {
   /// Target window `id` (`CGWindowID`) settled on the session's display at `width` by `height` physical pixels; sent
   /// only to connections that sent `subscribeWindowSettled`.
   case windowSettled(id: UInt32, width: UInt32, height: UInt32)
+  /// Current text of the host pasteboard (nil when none), answering `fetchClipboard` and pushed on change to
+  /// connections that sent `subscribeClipboard`.
+  case clipboard(text: String?)
 
   /// A message's key is its case's position, and a field's its position in the case, so new ones go at the end.
   private enum CodingKeys: Int, CodingKey {
@@ -94,7 +97,7 @@ public enum ControlResponse: Codable, Hashable, Sendable {
     case authenticationFailed, sessionReady, controller, sessionFailed, display, quality, menuBar, menu, menuFailed
     case launcher, launched, launchFailed, awaitingWindow, noWindowOpened, windowClosed, closeFailed, touchBar
     case touchBarFailed, textInputFocus, textInputMoved, screenLocked, screenUnlocked, unlockFailed
-    case captureWanted, requestCameraKeyframe, dockMenu, windowSettled
+    case captureWanted, requestCameraKeyframe, dockMenu, windowSettled, clipboard
   }
   private enum HelloCodingKeys: Int, CodingKey { case host }
   private enum PasswordRequiredCodingKeys: Int, CodingKey { case user }
@@ -123,6 +126,7 @@ public enum ControlResponse: Codable, Hashable, Sendable {
   private enum CaptureWantedCodingKeys: Int, CodingKey { case camera }
   private enum DockMenuCodingKeys: Int, CodingKey { case path, items }
   private enum WindowSettledCodingKeys: Int, CodingKey { case id, width, height }
+  private enum ClipboardCodingKeys: Int, CodingKey { case text }
 }
 
 public enum AuthenticationFailure: Int, Codable, Hashable, Sendable {

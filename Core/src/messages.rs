@@ -98,6 +98,11 @@ pub enum Request {
         value: f64,
     },
     SubscribeWindowSettled {},
+    SubscribeClipboard {},
+    FetchClipboard {},
+    SetClipboard {
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -208,6 +213,10 @@ pub enum Response {
         id: u32,
         width: u32,
         height: u32,
+    },
+    Clipboard {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
     },
 }
 
@@ -633,6 +642,9 @@ mod tests {
             Request::PressDockMenuItem { path: "/Applications/Safari.app".into(), item: vec![7, 0] },
             Request::SetTouchBarValue { pid: 501, path: vec![0, 2], value: 0.5 },
             Request::SubscribeWindowSettled {},
+            Request::SubscribeClipboard {},
+            Request::FetchClipboard {},
+            Request::SetClipboard { text: "hello".into() },
         ]
     }
 
@@ -759,6 +771,8 @@ mod tests {
                 items: vec![MenuItem { title: "Quit".into(), is_enabled: true, mark: None, shortcut: None, submenu: None }],
             },
             Response::WindowSettled { id: 4242, width: 1180, height: 2556 },
+            Response::Clipboard { text: Some("hello".into()) },
+            Response::Clipboard { text: None },
         ]
     }
 
@@ -818,6 +832,11 @@ mod tests {
         assert_eq!(focus.encode().unwrap(), [0xA1, 0x18, 0x1A, 0xA0]);
         assert_eq!(Response::decode(&[0xA1, 0x18, 0x1A, 0xA0]).unwrap(), focus);
         assert!(Response::decode(&[0xA1, 0x18, 0x1A, 0xA1, 0x00, 0xF6]).is_err());
+
+        let clipboard = Response::Clipboard { text: None };
+        assert_eq!(clipboard.encode().unwrap(), [0xA1, 0x18, 0x23, 0xA0]);
+        assert_eq!(Response::decode(&[0xA1, 0x18, 0x23, 0xA0]).unwrap(), clipboard);
+        assert!(Response::decode(&[0xA1, 0x18, 0x23, 0xA1, 0x00, 0xF6]).is_err());
     }
 
     #[test]
