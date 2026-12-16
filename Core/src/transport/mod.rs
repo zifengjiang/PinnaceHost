@@ -5,6 +5,7 @@
 mod ice;
 mod quic;
 mod stream;
+mod turn_tls;
 
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;

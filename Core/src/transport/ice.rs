@@ -2,7 +2,7 @@
 //! becomes a socket that quinn runs on, with the same TLS, ALPN and preambles as on a listening port, kept open across
 //! sessions while ICE consent holds so checks and reconnects reuse the punched tunnel.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Debug, Formatter};
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
@@ -19,7 +19,7 @@ use stun::message::{BINDING_REQUEST, Getter, Message};
 use stun::xoraddr::XorMappedAddress;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
-use tokio::task::JoinSet;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use webrtc_ice::agent::Agent;
 use webrtc_ice::agent::agent_config::AgentConfig;
@@ -30,14 +30,13 @@ use webrtc_ice::candidate::{Candidate, CandidateType};
 use webrtc_ice::mdns::MulticastDnsMode;
 use webrtc_ice::network_type::NetworkType;
 use webrtc_ice::state::ConnectionState;
-use webrtc_ice::url::Url;
+use webrtc_ice::url::{ProtoType, SchemeType, Url};
 use webrtc_util::Conn;
 
-use super::quic;
-use super::{Connection, Error, PathKind, QUEUE};
+use super::{Connection, Error, PathKind, QUEUE, quic, turn_tls};
 
 const ICE_TIMEOUT: Duration = Duration::from_secs(30);
-const GATHER_TIMEOUT: Duration = Duration::from_millis(1500);
+const GATHER_TIMEOUT: Duration = Duration::from_millis(2500);
 const CACHED_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Binding requests to a STUN server that hasn't answered go out again at these offsets from the first.
 const STUN_RESENDS: [Duration; 3] = [Duration::ZERO, Duration::from_millis(250), Duration::from_millis(600)];
@@ -117,10 +116,21 @@ pub enum Mapping {
     Unknown,
 }
 
+struct AbortOnDrop(Option<JoinHandle<Vec<String>>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// One side's agent for one attempt: gather candidates, exchange them and the credentials, then `dial` or accept.
 pub struct IceAgent {
     agent: Closing,
     gathered: mpsc::UnboundedReceiver<Option<String>>,
+    tls_turn: AbortOnDrop,
     mapping: Mapping,
     /// This side's server-reflexive candidate, on the socket its mapping was found with.
     reflexive: Option<String>,
@@ -130,9 +140,16 @@ impl IceAgent {
     /// Starts gathering host and relay candidates, then maps the NAT with the STUN servers: the socket that asked them
     /// becomes this side's server-reflexive candidate. Loopback addresses are candidates only for tests.
     pub async fn gather(servers: &[IceServer], include_loopback: bool) -> Result<Self, Error> {
-        let (stun, turn): (Vec<&IceServer>, Vec<&IceServer>) = servers.iter().partition(|server| server.url.starts_with("stun:"));
-        let urls = turn.into_iter().map(server_url).collect::<Result<Vec<_>, _>>()?;
-        let candidate_types = if urls.is_empty() {
+        Self::gather_inner(servers, include_loopback, turn_tls::webpki_tls_config()).await
+    }
+
+    async fn gather_inner(
+        servers: &[IceServer],
+        include_loopback: bool,
+        tls_config: Arc<rustls::ClientConfig>,
+    ) -> Result<Self, Error> {
+        let (stun, urls, tls_targets) = split_servers(servers)?;
+        let candidate_types = if urls.is_empty() && tls_targets.is_empty() {
             vec![CandidateType::Host]
         } else {
             vec![CandidateType::Host, CandidateType::Relay]
@@ -160,20 +177,62 @@ impl IceAgent {
             Box::pin(std::future::ready(()))
         }));
         agent.0.gather_candidates()?;
+        let tls_turn = AbortOnDrop((!tls_targets.is_empty()).then(|| {
+            tokio::spawn(turn_tls::gather_tls_relays(Arc::clone(&agent.0), tls_targets, tls_config))
+        }));
         let (mapping, reflexive) = map_nat(&agent.0, &stun).await?;
-        Ok(IceAgent { agent, gathered, mapping, reflexive })
+        Ok(IceAgent { agent, gathered, tls_turn, mapping, reflexive })
     }
 
     /// The candidates gathered, each once, until gathering finishes or `GATHER_TIMEOUT` passes. Lines are in the SDP
     /// form of section 11, `candidate:` included.
     pub async fn candidates(&mut self) -> Vec<String> {
         let mut found: Vec<String> = self.reflexive.iter().cloned().collect();
-        let _ = tokio::time::timeout(GATHER_TIMEOUT, async {
-            while let Some(Some(candidate)) = self.gathered.recv().await {
-                found.push(candidate);
+        let mut seen: HashSet<String> = found.iter().cloned().collect();
+        let mut push_unique = |line: String| {
+            if seen.insert(line.clone()) {
+                found.push(line);
+            }
+        };
+
+        let mut gathered_done = false;
+        let mut tls_turn = self.tls_turn.0.take();
+        let deadline = Instant::now() + GATHER_TIMEOUT;
+
+        let _ = tokio::time::timeout_at(deadline, async {
+            loop {
+                if gathered_done && tls_turn.is_none() {
+                    break;
+                }
+                tokio::select! {
+                    item = self.gathered.recv(), if !gathered_done => match item {
+                        Some(Some(candidate)) => push_unique(candidate),
+                        Some(None) | None => gathered_done = true,
+                    },
+                    joined = async {
+                        match tls_turn.as_mut() {
+                            Some(handle) => handle.await,
+                            None => std::future::pending().await,
+                        }
+                    }, if tls_turn.is_some() => {
+                        tls_turn = None;
+                        if let Ok(lines) = joined {
+                            for line in lines {
+                                push_unique(line);
+                            }
+                        }
+                    }
+                }
             }
         })
         .await;
+
+        if let Some(handle) = tls_turn.take() {
+            handle.abort();
+        }
+        while let Ok(Some(candidate)) = self.gathered.try_recv() {
+            push_unique(candidate);
+        }
         found
     }
 
@@ -284,6 +343,73 @@ impl IceAgent {
         log::info!("probing {PROBE_ROUNDS} rounds of {PROBE_ROUND} random ports at {ip}");
         self.agent.0.probe(probe_targets(ip), PROBE_BATCH, PROBE_INTERVAL);
     }
+}
+
+fn split_servers(servers: &[IceServer]) -> Result<(Vec<&IceServer>, Vec<Url>, Vec<turn_tls::TlsTurnTarget>), webrtc_ice::Error> {
+    let mut stun = Vec::new();
+    let mut udp_turn = Vec::new();
+    let mut tls_turn = Vec::new();
+    let mut cloudflare_creds: Vec<(String, String)> = Vec::new();
+
+    for server in servers {
+        if server.url.starts_with("stun:") {
+            stun.push(server);
+            continue;
+        }
+        let url = server_url(server)?;
+        if url.scheme == SchemeType::Turns {
+            if url.proto != ProtoType::Tcp {
+                return Err(webrtc_ice::Error::ErrProtoType);
+            }
+            if !url.username.is_empty() && !url.password.is_empty() {
+                tls_turn.push(turn_tls::TlsTurnTarget {
+                    host: url.host,
+                    port: url.port,
+                    username: url.username,
+                    credential: url.password,
+                });
+            }
+            continue;
+        }
+        if url.scheme == SchemeType::Turn
+            && url.proto == ProtoType::Udp
+            && url.host.eq_ignore_ascii_case("turn.cloudflare.com")
+            && !url.username.is_empty()
+            && !url.password.is_empty()
+        {
+            let creds = (url.username.clone(), url.password.clone());
+            if !cloudflare_creds.contains(&creds) {
+                cloudflare_creds.push(creds);
+            }
+        }
+        udp_turn.push(url);
+    }
+
+    // D1 host rows carry UDP TURN URLs only for compatibility with older clients; supplement Cloudflare's
+    // TURN-over-TLS ports (5349 primary, 443 fallback) here for the same ephemeral credentials.
+    for (username, credential) in cloudflare_creds {
+        let already_present = tls_turn.iter().any(|target| {
+            target.host.eq_ignore_ascii_case("turn.cloudflare.com")
+                && target.username == username
+                && target.credential == credential
+        });
+        if !already_present {
+            tls_turn.push(turn_tls::TlsTurnTarget {
+                host: "turn.cloudflare.com".to_owned(),
+                port: 5349,
+                username: username.clone(),
+                credential: credential.clone(),
+            });
+            tls_turn.push(turn_tls::TlsTurnTarget {
+                host: "turn.cloudflare.com".to_owned(),
+                port: 443,
+                username,
+                credential,
+            });
+        }
+    }
+
+    Ok((stun, udp_turn, tls_turn))
 }
 
 fn server_url(server: &IceServer) -> Result<Url, webrtc_ice::Error> {
@@ -641,6 +767,30 @@ impl UdpPoller for Writable {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::identity::Identity;
+    use crate::tls::{AcceptedKeys, client_config, server_config};
+    use crate::transport::Carrier;
+    use crate::wire::{Channel, Frame};
+    use rcgen::{CertificateParams, KeyPair, PKCS_ECDSA_P256_SHA256};
+    use rustls::RootCertStore;
+    use rustls::pki_types::PrivateKeyDer;
+    use stun::attributes::ATTR_USERNAME;
+    use stun::error_code::CODE_UNAUTHORIZED;
+    use stun::fingerprint::FINGERPRINT;
+    use stun::integrity::MessageIntegrity;
+    use stun::message::{
+        CLASS_ERROR_RESPONSE, CLASS_INDICATION, CLASS_REQUEST, CLASS_SUCCESS_RESPONSE, METHOD_ALLOCATE,
+        METHOD_CHANNEL_BIND, METHOD_CREATE_PERMISSION, METHOD_DATA, METHOD_REFRESH, METHOD_SEND, MessageType,
+    };
+    use stun::textattrs::{Nonce, Realm, Username};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+    use turn::proto::chandata::ChannelData;
+    use turn::proto::channum::ChannelNumber;
+    use turn::proto::data::Data;
+    use turn::proto::lifetime::Lifetime;
+    use turn::proto::peeraddr::PeerAddress;
+    use turn::proto::relayaddr::RelayedAddress;
 
     #[test]
     fn classifies_mappings() {
@@ -661,5 +811,365 @@ mod tests {
         round.sort_unstable();
         round.dedup();
         assert_eq!(round.len(), PROBE_ROUND - 1);
+    }
+
+    #[test]
+    fn split_servers_supplements_cloudflare_tls_and_respects_explicit_turns() {
+        let servers = vec![
+            IceServer { url: "stun:stun.cloudflare.com:3478".into(), username: String::new(), credential: String::new() },
+            IceServer { url: "turn:turn.cloudflare.com:3478?transport=udp".into(), username: "u1".into(), credential: "p1".into() },
+            IceServer { url: "turn:turn.cloudflare.com:443?transport=udp".into(), username: "u1".into(), credential: "p1".into() },
+            IceServer { url: "turn:other.example.com:3478?transport=udp".into(), username: "u2".into(), credential: "p2".into() },
+        ];
+        let (stun, udp, tls) = split_servers(&servers).unwrap();
+        assert_eq!(stun.len(), 1);
+        assert_eq!(udp.len(), 3);
+        assert_eq!(
+            tls,
+            vec![
+                turn_tls::TlsTurnTarget { host: "turn.cloudflare.com".into(), port: 5349, username: "u1".into(), credential: "p1".into() },
+                turn_tls::TlsTurnTarget { host: "turn.cloudflare.com".into(), port: 443, username: "u1".into(), credential: "p1".into() },
+            ]
+        );
+
+        // Explicit turns: suppresses duplicate synthesis for the same credentials, and defaults port to 5349.
+        let explicit = vec![
+            IceServer { url: "turn:turn.cloudflare.com:3478?transport=udp".into(), username: "u1".into(), credential: "p1".into() },
+            IceServer { url: "turns:turn.cloudflare.com".into(), username: "u1".into(), credential: "p1".into() },
+        ];
+        let (_, _, tls2) = split_servers(&explicit).unwrap();
+        assert_eq!(
+            tls2,
+            vec![turn_tls::TlsTurnTarget { host: "turn.cloudflare.com".into(), port: 5349, username: "u1".into(), credential: "p1".into() }]
+        );
+
+        // turns:?transport=udp is rejected.
+        let bad = [IceServer { url: "turns:turn.cloudflare.com:5349?transport=udp".into(), username: "u".into(), credential: "p".into() }];
+        assert!(split_servers(&bad).is_err());
+
+        // Missing credentials are skipped cleanly.
+        let no_creds = [IceServer { url: "turns:turn.cloudflare.com:5349?transport=tcp".into(), username: String::new(), credential: String::new() }];
+        let (_, _, tls3) = split_servers(&no_creds).unwrap();
+        assert!(tls3.is_empty());
+    }
+
+    struct MockTlsTurn {
+        port: u16,
+        client_tls: Arc<rustls::ClientConfig>,
+        _task: JoinHandle<()>,
+    }
+
+    async fn spawn_mock_tls_turn(san_names: Vec<String>, expected_user: &str, expected_pass: &str) -> MockTlsTurn {
+        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let cert = CertificateParams::new(san_names).unwrap().self_signed(&key_pair).unwrap();
+        let cert_der = cert.der().clone();
+        let key_der = PrivateKeyDer::Pkcs8(key_pair.serialize_der().into());
+
+        let server_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(crate::tls::webpki_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der.clone()], key_der)
+                .unwrap(),
+        );
+        let mut roots = RootCertStore::empty();
+        roots.add(cert_der).unwrap();
+        let client_tls = Arc::new(
+            rustls::ClientConfig::builder_with_provider(crate::tls::webpki_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor = TlsAcceptor::from(server_cfg);
+        let user = expected_user.to_owned();
+        let pass = expected_pass.to_owned();
+
+        let task = tokio::spawn(async move {
+            while let Ok((tcp, peer_addr)) = listener.accept().await {
+                let _ = tcp.set_nodelay(true);
+                let acceptor = acceptor.clone();
+                let user = user.clone();
+                let pass = pass.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else { return };
+                    let local_addr = tls.get_ref().0.local_addr().unwrap();
+                    let conn = turn_tls::TurnTlsConn::from_stream(tls, local_addr, peer_addr);
+                    serve_mock_turn_conn(conn, peer_addr, user, pass).await;
+                });
+            }
+        });
+
+        MockTlsTurn { port, client_tls, _task: task }
+    }
+
+    async fn serve_mock_turn_conn(
+        conn: Arc<turn_tls::TurnTlsConn>,
+        peer_addr: SocketAddr,
+        expected_user: String,
+        expected_pass: String,
+    ) {
+        let realm = "pinnace-test".to_owned();
+        let nonce = "test-nonce".to_owned();
+        let relay_udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let relayed_addr = relay_udp.local_addr().unwrap();
+        let permissions: Arc<Mutex<HashSet<IpAddr>>> = Arc::new(Mutex::new(HashSet::new()));
+        let channels: Arc<Mutex<HashMap<u16, SocketAddr>>> = Arc::new(Mutex::new(HashMap::new()));
+        let peer_channels: Arc<Mutex<HashMap<SocketAddr, u16>>> = Arc::new(Mutex::new(HashMap::new()));
+
+        let udp_rx = Arc::clone(&relay_udp);
+        let conn_tx = Arc::clone(&conn);
+        let perms_rx = Arc::clone(&permissions);
+        let pchan_rx = Arc::clone(&peer_channels);
+        let udp_task = tokio::spawn(async move {
+            let mut buf = vec![0u8; 65535];
+            while let Ok((n, from)) = udp_rx.recv_from(&mut buf).await {
+                if !perms_rx.lock().unwrap().contains(&from.ip()) {
+                    continue;
+                }
+                let bound = pchan_rx.lock().unwrap().get(&from).copied();
+                let wire = if let Some(ch) = bound {
+                    let mut cd = ChannelData { number: ChannelNumber(ch), data: buf[..n].to_vec(), ..Default::default() };
+                    cd.encode();
+                    cd.raw
+                } else {
+                    let mut msg = Message::new();
+                    msg.build(&[
+                        Box::new(MessageType::new(METHOD_DATA, CLASS_INDICATION)),
+                        Box::new(PeerAddress { ip: from.ip(), port: from.port() }),
+                        Box::new(Data(buf[..n].to_vec())),
+                    ])
+                    .unwrap();
+                    msg.raw
+                };
+                if conn_tx.send_to(&wire, peer_addr).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let integrity = MessageIntegrity::new_long_term_integrity(expected_user.clone(), realm.clone(), expected_pass);
+        let mut buf = vec![0u8; 65535];
+        while let Ok((n, _)) = conn.recv_from(&mut buf).await {
+            let pkt = &buf[..n];
+            if ChannelData::is_channel_data(pkt) {
+                let mut cd = ChannelData { raw: pkt.to_vec(), ..Default::default() };
+                if cd.decode().is_ok() {
+                    let dest = channels.lock().unwrap().get(&cd.number.0).copied();
+                    if let Some(dest) = dest {
+                        let _ = relay_udp.send_to(&cd.data, dest).await;
+                    }
+                }
+                continue;
+            }
+            let mut req = Message::new();
+            req.raw = pkt.to_vec();
+            if req.decode().is_err() {
+                continue;
+            }
+            if req.typ == MessageType::new(METHOD_SEND, CLASS_INDICATION) {
+                let (mut peer, mut data) = (PeerAddress::default(), Data::default());
+                if peer.get_from(&req).is_ok() && data.get_from(&req).is_ok() {
+                    let dest = SocketAddr::new(peer.ip, peer.port);
+                    let permitted = permissions.lock().unwrap().contains(&dest.ip());
+                    if permitted {
+                        let _ = relay_udp.send_to(&data.0, dest).await;
+                    }
+                }
+                continue;
+            }
+            if req.typ.class != CLASS_REQUEST {
+                continue;
+            }
+            let mut reply = Message::new();
+            match req.typ.method {
+                METHOD_ALLOCATE => {
+                    if !req.contains(stun::attributes::ATTR_MESSAGE_INTEGRITY) {
+                        reply
+                            .build(&[
+                                Box::new(req.transaction_id),
+                                Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_ERROR_RESPONSE)),
+                                Box::new(CODE_UNAUTHORIZED),
+                                Box::new(Realm::new(stun::attributes::ATTR_REALM, realm.clone())),
+                                Box::new(Nonce::new(stun::attributes::ATTR_NONCE, nonce.clone())),
+                                Box::new(FINGERPRINT),
+                            ])
+                            .unwrap();
+                    } else if Username::get_from_as(&req, ATTR_USERNAME).ok().is_some_and(|u| u.text == expected_user)
+                        && integrity.check(&mut req).is_ok()
+                    {
+                        reply
+                            .build(&[
+                                Box::new(req.transaction_id),
+                                Box::new(MessageType::new(METHOD_ALLOCATE, CLASS_SUCCESS_RESPONSE)),
+                                Box::new(RelayedAddress { ip: relayed_addr.ip(), port: relayed_addr.port() }),
+                                Box::new(XorMappedAddress { ip: peer_addr.ip(), port: peer_addr.port() }),
+                                Box::new(Lifetime(Duration::from_secs(600))),
+                                Box::new(integrity.clone()),
+                                Box::new(FINGERPRINT),
+                            ])
+                            .unwrap();
+                    }
+                }
+                METHOD_CREATE_PERMISSION => {
+                    let mut peer = PeerAddress::default();
+                    if integrity.check(&mut req).is_ok() && peer.get_from(&req).is_ok() {
+                        permissions.lock().unwrap().insert(peer.ip);
+                        reply
+                            .build(&[
+                                Box::new(req.transaction_id),
+                                Box::new(MessageType::new(METHOD_CREATE_PERMISSION, CLASS_SUCCESS_RESPONSE)),
+                                Box::new(integrity.clone()),
+                                Box::new(FINGERPRINT),
+                            ])
+                            .unwrap();
+                    }
+                }
+                METHOD_CHANNEL_BIND => {
+                    let (mut peer, mut ch) = (PeerAddress::default(), ChannelNumber::default());
+                    if integrity.check(&mut req).is_ok()
+                        && peer.get_from(&req).is_ok()
+                        && ch.get_from(&req).is_ok()
+                    {
+                        let dest = SocketAddr::new(peer.ip, peer.port);
+                        permissions.lock().unwrap().insert(peer.ip);
+                        channels.lock().unwrap().insert(ch.0, dest);
+                        peer_channels.lock().unwrap().insert(dest, ch.0);
+                        reply
+                            .build(&[
+                                Box::new(req.transaction_id),
+                                Box::new(MessageType::new(METHOD_CHANNEL_BIND, CLASS_SUCCESS_RESPONSE)),
+                                Box::new(integrity.clone()),
+                                Box::new(FINGERPRINT),
+                            ])
+                            .unwrap();
+                    }
+                }
+                METHOD_REFRESH => {
+                    if integrity.check(&mut req).is_ok() {
+                        reply
+                            .build(&[
+                                Box::new(req.transaction_id),
+                                Box::new(MessageType::new(METHOD_REFRESH, CLASS_SUCCESS_RESPONSE)),
+                                Box::new(Lifetime(Duration::from_secs(600))),
+                                Box::new(integrity.clone()),
+                                Box::new(FINGERPRINT),
+                            ])
+                            .unwrap();
+                    }
+                }
+                _ => continue,
+            }
+            if !reply.raw.is_empty() && conn.send_to(&reply.raw, peer_addr).await.is_err() {
+                break;
+            }
+        }
+        udp_task.abort();
+        let _ = conn.close().await;
+    }
+
+    async fn silent_udp_port() -> (UdpSocket, u16) {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        (socket, port)
+    }
+
+    #[tokio::test]
+    async fn turns_gathers_relay_when_udp_is_unresponsive_and_falls_back_across_ports() {
+        let (_stun_guard, silent_stun_port) = silent_udp_port().await;
+        let (_turn_guard, silent_turn_port) = silent_udp_port().await;
+        let closed_tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_tcp.local_addr().unwrap().port();
+        drop(closed_tcp);
+
+        let server = spawn_mock_tls_turn(vec!["localhost".into(), "127.0.0.1".into()], "user", "secret").await;
+        let servers = [
+            IceServer { url: format!("stun:127.0.0.1:{silent_stun_port}"), username: String::new(), credential: String::new() },
+            IceServer { url: format!("turn:127.0.0.1:{silent_turn_port}?transport=udp"), username: "user".into(), credential: "secret".into() },
+            IceServer { url: format!("turns:localhost:{closed_port}?transport=tcp"), username: "user".into(), credential: "secret".into() },
+            IceServer { url: format!("turns:localhost:{}?transport=tcp", server.port), username: "user".into(), credential: "secret".into() },
+        ];
+
+        let mut agent = IceAgent::gather_inner(&servers, false, Arc::clone(&server.client_tls)).await.unwrap();
+        assert_eq!(agent.mapping(), Mapping::Unknown);
+        let candidates = agent.candidates().await;
+        assert!(
+            candidates.iter().any(|c| c.contains(" typ relay ")),
+            "expected a relay candidate from turns fallback despite dead UDP, got {candidates:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn turns_rejects_mismatched_tls_certificate() {
+        let server = spawn_mock_tls_turn(vec!["wrong.example.com".into()], "user", "secret").await;
+        let servers = [IceServer {
+            url: format!("turns:127.0.0.1:{}?transport=tcp", server.port),
+            username: "user".into(),
+            credential: "secret".into(),
+        }];
+        let mut agent = IceAgent::gather_inner(&servers, false, Arc::clone(&server.client_tls)).await.unwrap();
+        let candidates = agent.candidates().await;
+        assert!(
+            !candidates.iter().any(|c| c.contains(" typ relay ")),
+            "untrusted/wrong-SAN TLS cert must not yield a relay candidate: {candidates:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn turns_relays_ice_and_quic_frames_end_to_end() {
+        let server = spawn_mock_tls_turn(vec!["localhost".into(), "127.0.0.1".into()], "user", "secret").await;
+        let servers = [IceServer {
+            url: format!("turns:127.0.0.1:{}?transport=tcp", server.port),
+            username: "user".into(),
+            credential: "secret".into(),
+        }];
+
+        let (host, client) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let mut host_agent = IceAgent::gather_inner(&servers, false, Arc::clone(&server.client_tls)).await.unwrap();
+        let mut client_agent = IceAgent::gather_inner(&servers, false, Arc::clone(&server.client_tls)).await.unwrap();
+
+        let host_relays: Vec<String> = host_agent.candidates().await.into_iter().filter(|c| c.contains(" typ relay ")).collect();
+        let client_relays: Vec<String> = client_agent.candidates().await.into_iter().filter(|c| c.contains(" typ relay ")).collect();
+        assert!(!host_relays.is_empty() && !client_relays.is_empty(), "host={host_relays:?} client={client_relays:?}");
+
+        host_agent.add_remote(&client_relays, Mapping::Unknown).await.unwrap();
+        client_agent.add_remote(&host_relays, Mapping::Unknown).await.unwrap();
+        let host_creds = host_agent.credentials().await;
+        let client_creds = client_agent.credentials().await;
+
+        let mut listener = super::super::Listener::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(server_config(&host, AcceptedKeys::only([client.key()])).unwrap()),
+        )
+        .await
+        .unwrap();
+        let client_side = Arc::new(client_config(&client, AcceptedKeys::only([host.key()])).unwrap());
+
+        listener.answerer().answer(host_agent, client_creds.0, client_creds.1);
+        let (accepted, connected) = tokio::join!(
+            listener.accept(),
+            client_agent.dial(host_creds.0, host_creds.1, client_side),
+        );
+        let (mut accepted, mut connected) = (accepted.unwrap(), connected.unwrap());
+
+        assert_eq!((accepted.carrier(), connected.carrier()), (Carrier::Quic, Carrier::Quic));
+        assert_eq!((accepted.path_kind(), connected.path_kind()), (PathKind::Relayed, PathKind::Relayed));
+
+        let msg_up = Frame::new(Channel::Control, b"via turns".to_vec()).unwrap();
+        let msg_down = Frame::new(Channel::Control, b"back via turns".to_vec()).unwrap();
+        connected.send(msg_up.clone()).await.unwrap();
+        assert_eq!(accepted.recv().await.unwrap(), msg_up);
+        accepted.send(msg_down.clone()).await.unwrap();
+        let received = loop {
+            let f = connected.recv().await.unwrap();
+            if f.channel != Channel::Bottle {
+                break f;
+            }
+        };
+        assert_eq!(received, msg_down);
     }
 }

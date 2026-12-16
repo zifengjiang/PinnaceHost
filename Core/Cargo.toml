@@ -8,6 +8,7 @@ repository = "https://pinnace.app"
 publish = false
 
 [dependencies]
+async-trait = "0.1"
 base64 = "0.22"
 blake2 = "0.10"
 bytes = "1.12.2"
@@ -32,6 +33,7 @@ stun = "0.17.3"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+turn = "0.17.3"
 url = "2.5"
 webpki-roots = "0.26"
 webrtc-ice = "0.17.3"
