@@ -115,4 +115,29 @@ struct BindingTests {
     accepted.close()
     connected.close()
   }
+
+  @Test func trySendAudioCrossesOverQuicAtPcmMtuSize() async throws {
+    let host = try Identity.generate()
+    let client = try Identity.generate()
+    let listener = try await Listener.bind(identity: host, port: 0)
+    defer { listener.close() }
+
+    async let accepting = listener.accept()
+    let connected = try await connect(identity: client, host: "localhost", port: listener.port(), hostKey: host.key())
+    let accepted = try await accepting
+    #expect(try await connected.recv().channel == .bottle)
+
+    accepted.admit()
+    accepted.enterSession()
+    connected.enterSession()
+
+    let pcmFramed = Data(repeating: 0x5A, count: 984)
+    try accepted.trySendAudio(payload: pcmFramed)
+    let received = try await connected.recv()
+    #expect(received.channel == .audio)
+    #expect(received.payload == pcmFramed)
+
+    accepted.close()
+    connected.close()
+  }
 }

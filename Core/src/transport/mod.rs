@@ -164,6 +164,11 @@ impl Connection {
         self.sender.send(frame).await
     }
 
+    /// Sends one audio frame synchronously without waiting behind control or video tasks.
+    pub fn try_send_audio(&self, frame: Frame) -> Result<(), Error> {
+        self.sender.try_send_audio(frame)
+    }
+
     /// A host calls this as it lets the client in, before it sends `hello`: the client's control messages may be
     /// `wire::MAX_CLIENT_CONTROL` long from here on, where before they were held to `wire::MAX_ADMISSION_CONTROL`.
     /// Changes nothing on a client's connection.
@@ -230,6 +235,18 @@ impl Sender {
         match &self.inner.route {
             Route::Stream(queues) => queues.send(frame).await,
             Route::Quic(route) => route.send(frame).await,
+        }
+    }
+
+    /// Sends one audio frame synchronously on the audio lane without waiting behind control or video tasks.
+    pub fn try_send_audio(&self, frame: Frame) -> Result<(), Error> {
+        if frame.channel != Channel::Audio {
+            return Err(Error::Wire(wire::Error::UnexpectedChannel(frame.channel)));
+        }
+        self.inner.link.sent.touch();
+        match &self.inner.route {
+            Route::Stream(queues) => queues.try_send_audio(frame),
+            Route::Quic(route) => route.try_send_audio(frame),
         }
     }
 

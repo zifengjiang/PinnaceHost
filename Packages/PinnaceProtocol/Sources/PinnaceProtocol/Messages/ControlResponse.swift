@@ -116,6 +116,8 @@ public enum ControlResponse: Codable, Hashable, Sendable {
   case managedServiceRestarted(service: ManagedServiceKind, ok: Bool, message: String?)
   /// Pushed to subscribed sessions when the host system cursor shape changes.
   case cursorShape(shape: CursorShape)
+  /// Confirms the concrete audio stream parameters applied in response to `setAudioConfig`. Keys 49–51 are reserved.
+  case audioConfigApplied(config: AudioStreamConfig)
 
   /// A message's key is its case's position, and a field's its position in the case, so new ones go at the end.
   private enum CodingKeys: Int, CodingKey {
@@ -127,6 +129,8 @@ public enum ControlResponse: Codable, Hashable, Sendable {
     case clipboardImage, fileTransferAck, fileTransferProgress, fileTransferCompleted, fileTransferFailed
     case hostFiles, fileTransferStart, hostFeatures
     case authPromptDetected, authPromptDismissed, authPromptResult, managedServiceRestarted, cursorShape
+    // Keys 49, 50, 51 are reserved for the parallel `fullDesktop` branch.
+    case audioConfigApplied = 52
   }
   private enum HelloCodingKeys: Int, CodingKey { case host }
   private enum PasswordRequiredCodingKeys: Int, CodingKey { case user }
@@ -169,6 +173,7 @@ public enum ControlResponse: Codable, Hashable, Sendable {
   private enum AuthPromptResultCodingKeys: Int, CodingKey { case id, ok, reason }
   private enum ManagedServiceRestartedCodingKeys: Int, CodingKey { case service, ok, message }
   private enum CursorShapeCodingKeys: Int, CodingKey { case shape }
+  private enum AudioConfigAppliedCodingKeys: Int, CodingKey { case config }
 }
 
 public enum AuthenticationFailure: Int, Codable, Hashable, Sendable {

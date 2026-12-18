@@ -122,6 +122,9 @@ public enum ControlRequest: Codable, Hashable, Sendable {
   case restartManagedService(service: ManagedServiceKind)
   /// Opts this connection in to real-time `cursorShape` updates when the host system cursor changes.
   case subscribeCursorShape
+  /// Selects the high-fidelity audio profile (`pcmLossless`, `opusHigh`, `opusStandard`, `auto`, or `legacyAACELD`)
+  /// and optional target bitrate override (`bps`) for Opus modes. Keys 49–51 are reserved for `fullDesktop`.
+  case setAudioConfig(profile: AudioProfile, bitrate: Int?)
 
   /// A message's key is its case's position, and a field's its position in the case, so new ones go at the end.
   private enum CodingKeys: Int, CodingKey {
@@ -134,6 +137,8 @@ public enum ControlRequest: Codable, Hashable, Sendable {
     case fileTransferStart, fileTransferFinish, fileTransferCancel, fetchHostFiles, requestHostFile, subscribeHostFiles
     case fetchHostFeatures
     case subscribeAuthPrompts, authPromptRespond, restartManagedService, subscribeCursorShape
+    // Keys 49, 50, 51 are reserved for the parallel `fullDesktop` branch.
+    case setAudioConfig = 52
   }
   private enum RequestCodeCodingKeys: Int, CodingKey { case client }
   private enum PasskeyCommitCodingKeys: Int, CodingKey { case round, commitment }
@@ -167,6 +172,7 @@ public enum ControlRequest: Codable, Hashable, Sendable {
   private enum RequestHostFileCodingKeys: Int, CodingKey { case id }
   private enum AuthPromptRespondCodingKeys: Int, CodingKey { case id, approved, password }
   private enum RestartManagedServiceCodingKeys: Int, CodingKey { case service }
+  private enum SetAudioConfigCodingKeys: Int, CodingKey { case profile, bitrate }
 
   /// The phases this request may be sent in. A request outside them is a protocol violation.
   public var phases: Set<RelayPhase> {
@@ -183,7 +189,8 @@ public enum ControlRequest: Codable, Hashable, Sendable {
       .setMaxFPS, .setScale, .subscribeClipboardImage, .fetchClipboardImage, .setClipboardImage,
       .fileTransferStart, .fileTransferFinish, .fileTransferCancel, .fetchHostFiles, .requestHostFile, .subscribeHostFiles,
       .fetchHostFeatures,
-      .subscribeAuthPrompts, .authPromptRespond, .restartManagedService, .subscribeCursorShape: [.session]
+      .subscribeAuthPrompts, .authPromptRespond, .restartManagedService, .subscribeCursorShape,
+      .setAudioConfig: [.session]
     }
   }
 }

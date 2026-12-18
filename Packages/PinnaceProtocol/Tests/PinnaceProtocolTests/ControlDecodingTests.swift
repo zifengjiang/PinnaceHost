@@ -368,3 +368,53 @@ private let studio: [UInt8] = [0x66, 0x53, 0x74, 0x75, 0x64, 0x69, 0x6F]
     .stylusPressure, .authApproval, .processRecovery, .cursorShape,
   ]))
 }
+
+@Test func highFidelityAudioExtensionAndReservedKeyGuards() throws {
+  #expect(HostFeature.highFidelityAudio.rawValue == 17)
+  let allExt: [HostFeature] = [
+    .dynamicStreamControl, .richClipboard, .fileTransfer, .windowSettled, .clipboard,
+    .stylusPressure, .authApproval, .processRecovery, .cursorShape, .highFidelityAudio,
+  ]
+  let bottle = HostFeature.encodeExtensionBottle(allExt)
+  #expect(bottle.utf8.count <= 256)
+  #expect(HostFeature.decodeExtensionBottle(bottle) == allExt)
+
+  // Key 52 (0x34): setAudioConfig & audioConfigApplied
+  let reqAuto = ControlRequest.setAudioConfig(profile: .auto, bitrate: nil)
+  let reqAutoBytes = Data([0xA1, 0x18, 0x34, 0xA1, 0x00, 0x04])
+  #expect(try CBOREncoder().encode(reqAuto) == reqAutoBytes)
+  #expect(try ControlRequest.decode(reqAutoBytes) == reqAuto)
+  #expect(reqAuto.phases == [.session])
+
+  let reqOpus = ControlRequest.setAudioConfig(profile: .opusHigh, bitrate: 192_000)
+  let reqOpusBytes = Data([0xA1, 0x18, 0x34, 0xA2, 0x00, 0x02, 0x01, 0x1A, 0x00, 0x02, 0xEE, 0x00])
+  #expect(try CBOREncoder().encode(reqOpus) == reqOpusBytes)
+  #expect(try ControlRequest.decode(reqOpusBytes) == reqOpus)
+
+  let applied = ControlResponse.audioConfigApplied(config: AudioStreamConfig(
+    profile: .pcmLossless,
+    codec: .pcmInt16LE,
+    sampleRate: 48_000,
+    channels: 2,
+    frameDurationMs: 5,
+    bitrate: 1_536_000,
+    primingFrames: 0,
+    generation: 1
+  ))
+  let appliedBytes = try CBOREncoder().encode(applied)
+  #expect(appliedBytes.prefix(4) == Data([0xA1, 0x18, 0x34, 0xA1]))
+  #expect(try ControlResponse.decode(appliedBytes) == applied)
+
+  // Feature 16 and Control keys 49–51 reserved for `fullDesktop` must remain unmapped here.
+  #expect(throws: WireError.malformed(.control)) {
+    try ControlResponse.decode(Data([0xA1, 0x18, 0x2B, 0xA1, 0x00, 0x81, 0x10]))
+  }
+  for reservedKey: UInt8 in [49, 50, 51] {
+    #expect(throws: WireError.malformed(.control)) {
+      try ControlRequest.decode(Data([0xA1, 0x18, reservedKey, 0xA0]))
+    }
+    #expect(throws: WireError.malformed(.control)) {
+      try ControlResponse.decode(Data([0xA1, 0x18, reservedKey, 0xA0]))
+    }
+  }
+}

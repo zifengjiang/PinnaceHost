@@ -34,7 +34,7 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
   /// the bottom is left out too, see `VirtualDisplay.dockStrip`.
   private let menuBarHeight: Int
   private let queue: DispatchQueue
-  private let send: (RelayChannel, Data) -> Void
+  private let send: @Sendable (RelayChannel, Data) -> Void
   private let onQuality: (StreamQuality) -> Void
   /// Video bytes the session has yet to hand to the network.
   private let backlog: () -> Int
@@ -63,7 +63,8 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
   private var quality: StreamQuality
   private var encoder: VTCompressionSession?
   private var encoderFormat: (width: Int, height: Int, pixelFormat: OSType)?
-  private var audio: AudioEncoder?
+  private let audioPipeline: AudioPipeline
+  private let audioPathHint: @Sendable () -> AudioPathHint
   /// The Mac's sound, tapped for as long as the stream runs, which also keeps the Mac's own output muted.
   private var systemAudio: SystemAudioTap?
   /// Whether the Mac's sound is encoded and sent; see `SessionOptions.audio`. Off, the sound is still tapped, so the
@@ -131,10 +132,11 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     highDynamicRange: Bool,
     audio: Bool,
     queue: DispatchQueue,
-    send: @escaping (RelayChannel, Data) -> Void,
+    send: @escaping @Sendable (RelayChannel, Data) -> Void,
     onQuality: @escaping (StreamQuality) -> Void,
     backlog: @escaping () -> Int,
-    baseSizeOverride: DisplaySize? = nil
+    baseSizeOverride: DisplaySize? = nil,
+    audioPathHint: @escaping @Sendable () -> AudioPathHint = { .lanDirect }
   ) {
     self.displayID = displayID
     self.menuBarHeight = menuBarHeight
@@ -142,6 +144,7 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     self.maxBitrate = maxBitrate
     self.maxFrameRate = min(max(maxFrameRate, 1), 60)
     self.baseSizeOverride = baseSizeOverride
+    self.audioPathHint = audioPathHint
     self.fitsContent = fitsContent
     self.fullChromaAllowed = fullChromaAllowed
     self.highDynamicRange = highDynamicRange
@@ -150,6 +153,9 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     self.send = send
     self.onQuality = onQuality
     self.backlog = backlog
+    self.audioPipeline = AudioPipeline(enabled: audio) { data in
+      send(.audio, data)
+    }
     let start = Self.initialBitrate(for: maxBitrate)
     quality = StreamQuality(bitrate: start, fps: 30, fullChroma: false, scale: 1, hdr: highDynamicRange)
     super.init()
@@ -174,9 +180,9 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
       ["com.apple.WindowManager", "com.apple.wallpaper.agent"].contains($0.bundleIdentifier)
     }
     // Made before the capture, so a tap that fails stops the start, and one that is freed with the start unmutes the Mac.
-    let tap = SystemAudioTap(queue: queue) { [weak self] buffer in
-      guard let self, self.sendsAudio else { return }
-      self.audio?.encode(buffer).forEach { self.send(.audio, $0) }
+    let pipeline = self.audioPipeline
+    let tap = SystemAudioTap(queue: pipeline.queue) { buffer, capturedAtUs in
+      pipeline.ingest(buffer, capturedAtUs: capturedAtUs)
     }
     try tap.start()
     let filter = SCContentFilter(display: shared.display, excludingApplications: wallpaper, exceptingWindows: [])
@@ -187,12 +193,12 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
       // The phone went while the capture started: nothing else would stop it, and the Mac would go on recording.
       guard !isStopped else {
         tap.stop()
+        audioPipeline.stop()
         return stream.stopCapture { _ in }
       }
       self.stream = stream
       if needsReconfigure { reconfigure() }
       systemAudio = tap
-      audio = AudioEncoder()
       onQuality(quality)
       let timer = DispatchSource.makeTimerSource(queue: queue)
       timer.schedule(deadline: .now() + .milliseconds(8), repeating: .milliseconds(8))
@@ -214,6 +220,7 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     stream = nil
     systemAudio?.stop()
     systemAudio = nil
+    audioPipeline.stop()
     encoder.map(VTCompressionSessionInvalidate)
     encoder = nil
   }
@@ -303,6 +310,22 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
   /// Changes `SessionOptions.audio`: the sound is sent again from the next buffer on, or not at all.
   public func setAudio(_ on: Bool) {
     sendsAudio = on
+    audioPipeline.setEnabled(on)
+  }
+
+  /// Switches the active high-fidelity audio profile mid-session and returns the concrete applied stream configuration.
+  @discardableResult
+  public func setAudioConfig(profile: AudioProfile, bitrate: Int?) -> AudioStreamConfig {
+    let hint = audioPathHint()
+    let applied = audioPipeline.configure(profile: profile, bitrate: bitrate, pathHint: hint)
+    log.notice(
+      "Audio config applied: profile=\(applied.profile.rawValue) codec=\(applied.codec.rawValue) frameMs=\(applied.frameDurationMs) bitrate=\(applied.bitrate) gen=\(applied.generation) hint=\(String(describing: hint), privacy: .public)"
+    )
+    return applied
+  }
+
+  public var currentAudioConfig: AudioStreamConfig {
+    audioPipeline.currentConfig
   }
 
   /// Moves the bitrate with the phone's latest report, every quarter second.

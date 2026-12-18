@@ -430,3 +430,51 @@ import Testing
   #expect(throws: WireError.malformed(.video)) { try VideoPacket(header + Data([0, 0, 0, 0])) }
   #expect(throws: WireError.malformed(.video)) { try VideoPacket(header + Data([0, 0, 0, 5, 1, 2])) }
 }
+
+@Test func audioPacketRoundTripAndValidation() throws {
+  let pcmPayload = Data(repeating: 0x3C, count: 960)
+  let pcm = AudioPacket(
+    flags: [.discontinuity],
+    codec: .pcmInt16LE,
+    generation: 3,
+    channels: 2,
+    sampleFrames: 240,
+    sequence: 0x0102_0304,
+    sentAtUs: 0x0011_2233_4455_6677,
+    captureDelayUs: 4_500,
+    payload: pcmPayload
+  )
+  let encodedPCM = pcm.encode()
+  #expect(encodedPCM.count == 24 + 960)
+  #expect(AudioPacket.hasMagicHeader(encodedPCM))
+  #expect(!AudioPacket.hasMagicHeader(Data([0x01, 0x02])))
+  #expect(try AudioPacket(encodedPCM) == pcm)
+
+  let silence = AudioPacket(
+    flags: [.silence],
+    codec: .opus,
+    generation: 4,
+    channels: 2,
+    sampleFrames: 0,
+    sequence: 99,
+    sentAtUs: 123_456,
+    captureDelayUs: 0,
+    payload: Data()
+  )
+  let encodedSilence = silence.encode()
+  #expect(encodedSilence.count == 24)
+  #expect(try AudioPacket(encodedSilence) == silence)
+
+  // Malformed variants: short header, bad magic, unknown flags, non-empty silence, wrong PCM byte count.
+  #expect(throws: WireError.malformed(.audio)) { _ = try AudioPacket(Data(count: 23)) }
+  var badMagic = encodedPCM
+  badMagic[0] = 0x00
+  #expect(throws: WireError.malformed(.audio)) { _ = try AudioPacket(badMagic) }
+  var badFlags = encodedPCM
+  badFlags[2] = 0x04
+  #expect(throws: WireError.malformed(.audio)) { _ = try AudioPacket(badFlags) }
+  let badPCM = encodedPCM.dropLast(2)
+  #expect(throws: WireError.malformed(.audio)) { _ = try AudioPacket(Data(badPCM)) }
+  let badSilence = encodedSilence + Data([0x01])
+  #expect(throws: WireError.malformed(.audio)) { _ = try AudioPacket(badSilence) }
+}

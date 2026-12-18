@@ -142,6 +142,18 @@ pub enum Request {
         service: ManagedServiceKind,
     },
     SubscribeCursorShape {},
+    /// Reserved for the parallel `fullDesktop` branch (keys 49–51).
+    #[doc(hidden)]
+    Reserved49 {},
+    #[doc(hidden)]
+    Reserved50 {},
+    #[doc(hidden)]
+    Reserved51 {},
+    SetAudioConfig {
+        profile: AudioProfile,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bitrate: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -312,6 +324,16 @@ pub enum Response {
     CursorShape {
         shape: CursorShape,
     },
+    /// Reserved for the parallel `fullDesktop` branch (keys 49–51).
+    #[doc(hidden)]
+    Reserved49 {},
+    #[doc(hidden)]
+    Reserved50 {},
+    #[doc(hidden)]
+    Reserved51 {},
+    AudioConfigApplied {
+        config: AudioStreamConfig,
+    },
 }
 
 impl Request {
@@ -436,6 +458,10 @@ pub enum Feature {
     AuthApproval,
     ProcessRecovery,
     CursorShape,
+    /// Reserved for the parallel `fullDesktop` branch (feature 16).
+    #[doc(hidden)]
+    Reserved16,
+    HighFidelityAudio,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,6 +500,35 @@ pub enum CursorShape {
     Crosshair,
     ResizeLeftRight,
     ResizeUpDown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioProfile {
+    LegacyAacEld,
+    PcmLossless,
+    OpusHigh,
+    OpusStandard,
+    Auto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioWireCodec {
+    AacEld,
+    PcmInt16Le,
+    Opus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioStreamConfig {
+    pub profile: AudioProfile,
+    pub codec: AudioWireCodec,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub frame_duration_ms: u32,
+    pub bitrate: u64,
+    pub priming_frames: u32,
+    pub generation: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -846,6 +901,8 @@ mod tests {
             Request::RestartManagedService { service: ManagedServiceKind::Orca },
             Request::RestartManagedService { service: ManagedServiceKind::PinnaceHostSelf },
             Request::SubscribeCursorShape {},
+            Request::SetAudioConfig { profile: AudioProfile::Auto, bitrate: None },
+            Request::SetAudioConfig { profile: AudioProfile::OpusHigh, bitrate: Some(192_000) },
         ]
     }
 
@@ -1025,6 +1082,7 @@ mod tests {
                     Feature::AuthApproval,
                     Feature::ProcessRecovery,
                     Feature::CursorShape,
+                    Feature::HighFidelityAudio,
                 ],
             },
             Response::AuthPromptDetected {
@@ -1050,6 +1108,30 @@ mod tests {
                 message: None,
             },
             Response::CursorShape { shape: CursorShape::IBeam },
+            Response::AudioConfigApplied {
+                config: AudioStreamConfig {
+                    profile: AudioProfile::PcmLossless,
+                    codec: AudioWireCodec::PcmInt16Le,
+                    sample_rate: 48_000,
+                    channels: 2,
+                    frame_duration_ms: 5,
+                    bitrate: 1_536_000,
+                    priming_frames: 0,
+                    generation: 1,
+                },
+            },
+            Response::AudioConfigApplied {
+                config: AudioStreamConfig {
+                    profile: AudioProfile::OpusHigh,
+                    codec: AudioWireCodec::Opus,
+                    sample_rate: 48_000,
+                    channels: 2,
+                    frame_duration_ms: 10,
+                    bitrate: 192_000,
+                    priming_frames: 312,
+                    generation: 2,
+                },
+            },
         ]
     }
 
@@ -1164,5 +1246,33 @@ mod tests {
         assert_eq!(ReceiverReport::decode(&report.encode()), Ok(report));
         assert!(ReceiverReport::decode(&[0; 23]).is_err());
         assert!(ReceiverReport::decode(&[0; 25]).is_err());
+    }
+
+    #[test]
+    fn audio_config_extensions_use_key_52_and_feature_17() {
+        let req = Request::SetAudioConfig { profile: AudioProfile::Auto, bitrate: None };
+        assert_eq!(req.encode().unwrap(), [0xA1, 0x18, 0x34, 0xA1, 0x00, 0x04]);
+        let req_br = Request::SetAudioConfig { profile: AudioProfile::OpusHigh, bitrate: Some(192_000) };
+        assert_eq!(
+            req_br.encode().unwrap(),
+            [0xA1, 0x18, 0x34, 0xA2, 0x00, 0x02, 0x01, 0x1A, 0x00, 0x02, 0xEE, 0x00]
+        );
+        let feat = Response::HostFeatures { features: vec![Feature::HighFidelityAudio] };
+        assert_eq!(feat.encode().unwrap(), [0xA1, 0x18, 0x2B, 0xA1, 0x00, 0x81, 0x11]);
+        let applied = Response::AudioConfigApplied {
+            config: AudioStreamConfig {
+                profile: AudioProfile::PcmLossless,
+                codec: AudioWireCodec::PcmInt16Le,
+                sample_rate: 48_000,
+                channels: 2,
+                frame_duration_ms: 5,
+                bitrate: 1_536_000,
+                priming_frames: 0,
+                generation: 1,
+            },
+        };
+        let encoded = applied.encode().unwrap();
+        assert_eq!(&encoded[..4], [0xA1, 0x18, 0x34, 0xA1]);
+        assert_eq!(Response::decode(&encoded).unwrap(), applied);
     }
 }

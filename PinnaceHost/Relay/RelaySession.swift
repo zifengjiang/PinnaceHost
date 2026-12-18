@@ -1,10 +1,12 @@
 import AppKit
+import Darwin
 import Dispatch
 import Foundation
 import os
 import PinnaceCore
 import PinnaceHostKit
 import PinnaceProtocol
+import Synchronization
 
 private nonisolated let log = Logger.host("RelayServer")
 
@@ -101,6 +103,8 @@ nonisolated final class RelaySession: @unchecked Sendable {
   private var outbox: [(frame: Frame, kind: Kind)] = []
   private var outboxBusy = false
   private var pendingVideoBytes = 0
+  private let audioStopped = Mutex<Bool>(false)
+  private let audioWarnLimiter = Mutex<UInt64>(0)
 
   /// When the connection came in, which its admission is timed from.
   private let began = ContinuousClock.now
@@ -366,6 +370,10 @@ nonisolated final class RelaySession: @unchecked Sendable {
       streamer?.setFitsContent(fits)
     case .setAudio(let on):
       streamer?.setAudio(on)
+    case .setAudioConfig(let profile, let bitrate):
+      if let applied = streamer?.setAudioConfig(profile: profile, bitrate: bitrate) {
+        sendControl(.audioConfigApplied(config: applied))
+      }
     case .setMaxFPS(let fps):
       streamer?.setMaxFrameRate(fps)
     case .setScale(let scale):
@@ -625,12 +633,16 @@ nonisolated final class RelaySession: @unchecked Sendable {
       // Pictures go out whole: the core splits each into parts, so sound and replies go between them.
       send: { [weak self] channel, data in
         guard let self else { return }
-        guard channel == .video else { return enqueue(Frame(channel: .audio, payload: data), kind: .audio) }
+        if channel == .audio {
+          self.sendAudioDirect(data)
+          return
+        }
         enqueue(Frame(channel: .video, payload: data), kind: .video)
       },
       onQuality: { [weak self] in self?.sendControl(.quality($0)) },
       // The core takes a picture on at once and writes it in the background, so most of the backlog is its own.
-      backlog: { [weak self] in self.map { $0.pendingVideoBytes + Int($0.connection.videoBacklog()) } ?? 0 }
+      backlog: { [weak self] in self.map { $0.pendingVideoBytes + Int($0.connection.videoBacklog()) } ?? 0 },
+      audioPathHint: { [weak self] in self?.audioPathHint() ?? .wanOrRelayed }
     )
     self.streamer = streamer
     askForCamera()
@@ -705,9 +717,66 @@ nonisolated final class RelaySession: @unchecked Sendable {
     pump()
   }
 
+  /// Sends paced audio frames straight to the connection's audio lane off `queue`, avoiding video/control head-of-line delay.
+  private func sendAudioDirect(_ data: Data) {
+    guard !audioStopped.withLock({ $0 }) else { return }
+    do {
+      try connection.trySendAudio(payload: data)
+    } catch PinnaceError.Closed {
+      queue.async { [self] in stop() }
+    } catch {
+      let nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+      let shouldLog = audioWarnLimiter.withLock { last -> Bool in
+        if last == 0 || nowNs >= last &+ 5_000_000_000 {
+          last = nowNs
+          return true
+        }
+        return false
+      }
+      if shouldLog {
+        log.warning("Audio datagram send skipped (\(data.count) B): \(error.localizedDescription, privacy: .public)")
+      }
+    }
+  }
+
+  private func audioPathHint() -> AudioPathHint {
+    guard connection.carrier() == .quic else { return .wanOrRelayed }
+    let pathKind = connection.pathKind()
+    if pathKind == .lan {
+      return .lanDirect
+    }
+    if pathKind == .direct {
+      let rttMs = connection.rttMs()
+      if Self.isLocalOrPrivateIP(connection.peerIp()) || (rttMs > 0 && rttMs <= 15) {
+        return .lanDirect
+      }
+    }
+    return .wanOrRelayed
+  }
+
+  private static func isLocalOrPrivateIP(_ rawIP: String) -> Bool {
+    let withoutZone = rawIP.split(separator: "%", maxSplits: 1).first.map(String.init) ?? rawIP
+    let lower = withoutZone.lowercased()
+    let ip = lower.hasPrefix("::ffff:") ? String(lower.dropFirst(7)) : lower
+    if ip == "::1" || ip.hasPrefix("fe80:") || ip.hasPrefix("fc") || ip.hasPrefix("fd") {
+      return true
+    }
+    if ip.hasPrefix("127.") || ip.hasPrefix("10.") || ip.hasPrefix("192.168.") || ip.hasPrefix("169.254.") {
+      return true
+    }
+    if ip.hasPrefix("172.") {
+      let parts = ip.split(separator: ".")
+      if parts.count == 4, let second = Int(parts[1]), (16...31).contains(second) {
+        return true
+      }
+    }
+    return false
+  }
+
   private func stop() {
     guard !stopped else { return }
     stopped = true
+    audioStopped.withLock { $0 = true }
     input.finish()
     pairingTask = nil
     // An attempt at the code given up halfway uses its code up like a wrong one.

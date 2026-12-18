@@ -96,6 +96,7 @@ fn transport(peer: Peer) -> Arc<TransportConfig> {
     let mut transport = TransportConfig::default();
     transport.max_idle_timeout(Some(IdleTimeout::from(VarInt::from_u32(DEAD_AFTER.as_millis() as u32))));
     transport.congestion_controller_factory(Arc::new(BbrConfig::default()));
+    transport.datagram_send_buffer_size(32 * 1024);
     let mut acks = AckFrequencyConfig::default();
     acks.ack_eliciting_threshold(VarInt::from_u32(9)).max_ack_delay(Some(Duration::from_millis(10)));
     transport.ack_frequency_config(Some(acks));
@@ -195,6 +196,10 @@ impl Route {
             }
             _ => self.send_control(frame).await,
         }
+    }
+
+    pub(super) fn try_send_audio(&self, frame: Frame) -> Result<(), Error> {
+        self.send_datagram(frame)
     }
 
     pub(super) fn pong(&self, pong: Frame) {

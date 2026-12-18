@@ -1,5 +1,6 @@
 import CoreAudio
 @preconcurrency import AVFoundation
+import Darwin
 import Foundation
 import os
 
@@ -12,7 +13,7 @@ private let log = Logger.host("SystemAudioTap")
 /// when another becomes the default, as when AirPods go, it starts again on that one.
 final class SystemAudioTap: @unchecked Sendable {
   private let queue: DispatchQueue
-  private let onBuffer: @Sendable (AVAudioPCMBuffer) -> Void
+  private let onBuffer: @Sendable (AVAudioPCMBuffer, UInt64) -> Void
   private var tap = AudioObjectID(kAudioObjectUnknown)
   private var aggregate = AudioObjectID(kAudioObjectUnknown)
   private var procID: AudioDeviceIOProcID?
@@ -23,7 +24,7 @@ final class SystemAudioTap: @unchecked Sendable {
     mElement: kAudioObjectPropertyElementMain
   )
 
-  init(queue: DispatchQueue, onBuffer: @escaping @Sendable (AVAudioPCMBuffer) -> Void) {
+  init(queue: DispatchQueue, onBuffer: @escaping @Sendable (AVAudioPCMBuffer, UInt64) -> Void) {
     self.queue = queue
     self.onBuffer = onBuffer
   }
@@ -81,14 +82,21 @@ final class SystemAudioTap: @unchecked Sendable {
     ]
     guard AudioHardwareCreateAggregateDevice(aggregateDescription as CFDictionary, &aggregate) == noErr
     else { throw StreamerError.audioTapUnavailable }
+    let bufferFrames = Self.configureBufferFrameSize(aggregate, targetFrames: 256)
     let queue = self.queue
     let onBuffer = self.onBuffer
+    let sampleRate = max(format.sampleRate, 1.0)
     let created = AudioDeviceCreateIOProcIDWithBlock(&procID, aggregate, nil) { _, input, _, _, _ in
       guard let copy = Self.copy(input, format) else { return }
-      queue.async { onBuffer(copy) }
+      let nowUs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000
+      let chunkUs = UInt64((Double(copy.frameLength) / sampleRate) * 1_000_000.0)
+      let capturedAtUs = nowUs >= chunkUs ? (nowUs - chunkUs) : 0
+      queue.async { onBuffer(copy, capturedAtUs) }
     }
     guard created == noErr, AudioDeviceStart(aggregate, procID) == noErr else { throw StreamerError.audioTapUnavailable }
-    log.notice("Tapping the Mac's sound; its output is muted while the tap is up")
+    log.notice(
+      "Tapping the Mac's sound (\(Int(format.sampleRate)) Hz, \(format.channelCount) ch, interleaved=\(format.isInterleaved), bufferFrames=\(bufferFrames)); its output is muted while the tap is up"
+    )
   }
 
   private func close() {
@@ -146,6 +154,23 @@ final class SystemAudioTap: @unchecked Sendable {
       return nil
     }
     return uid.takeRetainedValue() as String
+  }
+
+  /// Requests a compact 256-frame hardware quantum on the private aggregate device (~5.3 ms at 48 kHz) so Core Audio
+  /// delivers audio smoothly instead of large 512–2048 frame bursts. Returns the actual frame size after negotiation.
+  private static func configureBufferFrameSize(_ device: AudioObjectID, targetFrames: UInt32) -> UInt32 {
+    if let range = get(device, kAudioDevicePropertyBufferFrameSizeRange, AudioValueRange()) {
+      let clamped = min(max(Double(targetFrames), range.mMinimum), range.mMaximum)
+      var desired = UInt32(clamped.rounded())
+      var address = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyBufferFrameSize, mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+      )
+      _ = AudioObjectSetPropertyData(
+        device, &address, 0, nil, UInt32(MemoryLayout<UInt32>.size), &desired
+      )
+    }
+    return get(device, kAudioDevicePropertyBufferFrameSize, UInt32(0)) ?? 0
   }
 
   /// A copy of what Core Audio read, which it reuses once the read returns. Works for interleaved and planar alike.
