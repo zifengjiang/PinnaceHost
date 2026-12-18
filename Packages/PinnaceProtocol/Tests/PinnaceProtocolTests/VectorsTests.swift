@@ -208,6 +208,20 @@ private struct Vectors: Codable, Equatable {
       .subscribeClipboard,
       .fetchClipboard,
       .setClipboard(text: "hello"),
+      .setMaxFPS(fps: 2),
+      .setScale(scale: 0.75),
+      .subscribeClipboardImage,
+      .fetchClipboardImage,
+      .setClipboardImage(image: ClipboardImageInfo(id: "img_1", mime: "image/png", size: 128, width: 64, height: 64)),
+      .fileTransferStart(file: FileTransferInfo(
+        id: "xfer_1", name: "photo.jpg", size: 1024, mime: "image/jpeg", sha256: nil, chunkSize: 262_144
+      )),
+      .fileTransferFinish(id: "xfer_1", sha256: String(repeating: "ab", count: 32)),
+      .fileTransferCancel(id: "xfer_1"),
+      .fetchHostFiles,
+      .requestHostFile(id: "host_1"),
+      .subscribeHostFiles,
+      .fetchHostFeatures,
     ]
     let responses: [ControlResponse] = [
       .sessionReady(display: DisplaySize(width: 1180, height: 2556), videoCodec: .hevc, audioCodec: .aacELD),
@@ -231,6 +245,20 @@ private struct Vectors: Codable, Equatable {
       .windowSettled(id: 4242, width: 1180, height: 2556),
       .clipboard(text: "hello"),
       .clipboard(text: nil),
+      .clipboardImage(image: ClipboardImageInfo(id: "img_1", mime: "image/png", size: 128, width: 64, height: 64)),
+      .clipboardImage(image: nil),
+      .fileTransferAck(id: "xfer_1", accepted: true, reason: nil),
+      .fileTransferAck(id: "xfer_1", accepted: false, reason: "too large"),
+      .fileTransferProgress(id: "xfer_1", bytesTransferred: 512),
+      .fileTransferCompleted(id: "xfer_1", savedPath: "/Users/ada/Downloads/Veil/photo.jpg", sha256: String(repeating: "ab", count: 32)),
+      .fileTransferFailed(id: "xfer_1", reason: "cancelled"),
+      .hostFiles(files: [FileTransferInfo(
+        id: "host_1", name: "notes.txt", size: 42, mime: nil, sha256: nil, chunkSize: 262_144
+      )]),
+      .fileTransferStart(file: FileTransferInfo(
+        id: "host_1", name: "notes.txt", size: 42, mime: nil, sha256: nil, chunkSize: 262_144
+      )),
+      .hostFeatures(features: [.launcher, .dynamicStreamControl, .richClipboard, .fileTransfer, .windowSettled, .clipboard]),
     ]
     let messages = try requests.map { Message(direction: "request", cbor: hex(try CBOREncoder().encode($0))) }
       + responses.map { Message(direction: "response", cbor: hex(try CBOREncoder().encode($0))) }
@@ -254,6 +282,8 @@ private struct Vectors: Codable, Equatable {
       .windowThumbnail(id: 4242, jpeg: Data([0xFF, 0xD8])),
       .preview(jpeg: Data()),
       .touchBarPreview(title: "新标签页", jpeg: Data([0xFF])),
+      .clipboardImage(id: "img_01", data: Data([0x89, 0x50, 0x4E, 0x47])),
+      .fileChunk(transferID: "xfer-1", chunkIndex: 0, data: Data([0x01, 0x02, 0x03])),
     ]
 
     let codes = [0, 1, 1_000_000].map { UInt64($0) }

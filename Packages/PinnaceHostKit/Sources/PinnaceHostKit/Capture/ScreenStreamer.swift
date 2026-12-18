@@ -43,8 +43,12 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
   private var isStopped = false
   private var geometry: DisplaySize
   private var maxBitrate: Int
-  /// The most frames a second the phone wants, at most the capture's 60.
-  private let maxFrameRate: Int
+  /// The most frames a second the phone wants, at most the capture's 60 (updated dynamically via `setMaxFrameRate`).
+  private var maxFrameRate: Int
+  /// Optional client-requested maximum encoding scale (`0.25...1.0`), capping capture/encoder size without resizing the virtual display.
+  private var clientMaxScale = 1.0
+  /// Optional base pixel size override used in unit tests without a live `CGDirectDisplayID`.
+  private let baseSizeOverride: DisplaySize?
   /// Send only what the picture needs; see `SessionOptions.fitsContent`.
   private var fitsContent: Bool
   /// The video sent since `start`, for the log.
@@ -129,13 +133,15 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     queue: DispatchQueue,
     send: @escaping (RelayChannel, Data) -> Void,
     onQuality: @escaping (StreamQuality) -> Void,
-    backlog: @escaping () -> Int
+    backlog: @escaping () -> Int,
+    baseSizeOverride: DisplaySize? = nil
   ) {
     self.displayID = displayID
     self.menuBarHeight = menuBarHeight
     self.geometry = geometry
     self.maxBitrate = maxBitrate
     self.maxFrameRate = min(max(maxFrameRate, 1), 60)
+    self.baseSizeOverride = baseSizeOverride
     self.fitsContent = fitsContent
     self.fullChromaAllowed = fullChromaAllowed
     self.highDynamicRange = highDynamicRange
@@ -260,6 +266,40 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     change(bitrate: quality.bitrate, because: "fitting content turned \(fits ? "on" : "off")")
   }
 
+  /// Dynamically caps the encoder/capture frame rate (`1...60` fps, e.g. 1–2 fps in PiP and 60 fps on resume).
+  public func setMaxFrameRate(_ fps: Int) {
+    let clamped = min(max(fps, 1), 60)
+    guard clamped != maxFrameRate else { return }
+    let oldFPS = quality.fps
+    let oldCaptureFPS = captureFPS
+    maxFrameRate = clamped
+    if clamped > oldFPS {
+      lastEncode = .now - .seconds(1)
+    }
+    change(
+      bitrate: quality.bitrate,
+      because: "the phone allows \(clamped) fps",
+      bypassHold: false,
+      forceReconfigure: captureFPS != oldCaptureFPS
+    )
+    if clamped > oldFPS || pending != nil {
+      wake()
+    }
+  }
+
+  /// Dynamically caps the encoding scale (`0.25...1.0`) without resizing the virtual display.
+  public func setScale(_ scale: Double) {
+    guard scale.isFinite else { return }
+    let clamped = min(max(scale, 0.25), 1.0)
+    guard abs(clamped - clientMaxScale) > 0.0001 else { return }
+    clientMaxScale = clamped
+    change(
+      bitrate: quality.bitrate,
+      because: String(format: "the phone requested scale ×%.2f", clamped),
+      bypassHold: true
+    )
+  }
+
   /// Changes `SessionOptions.audio`: the sound is sent again from the next buffer on, or not at all.
   public func setAudio(_ on: Bool) {
     sendsAudio = on
@@ -360,8 +400,8 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
       second = Second()
       sent = (now, 0)
     }
-    // A still screen gets sharper passes, one only when fitting content, whose quality floor leaves little to gain.
-    let passes = fitsContent ? 1 : 3
+    // A still screen gets sharper passes, one only when fitting content, and none while throttled in PiP (<= 5 fps).
+    let passes = maxFrameRate <= 5 ? 0 : (fitsContent ? 1 : 3)
     if pending == nil, let last, last.passes < passes, now - last.time > .milliseconds(200) {
       self.last?.passes += 1
       self.last?.time = .now
@@ -391,7 +431,8 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     // At the capture's full 60 fps `SCStream` already paces frames at 1/60 s, so gating again at 13.3 ms only turns
     // slight compositor jitter into beat-frequency holds. Also give `backlog` ~31 ms (~2 frames) of headroom so QUIC's
     // 10 ms delayed ACKs don't falsely skip scroll frames on an idle LAN.
-    let hold: Skip? = if quality.fps < 60 && now - lastEncode < .seconds(0.8 / Double(quality.fps)) { .pacing }
+    let pacingFactor = quality.fps <= 10 ? 0.95 : 0.8
+    let hold: Skip? = if quality.fps < 60 && now - lastEncode < .seconds(pacingFactor / Double(quality.fps)) { .pacing }
       else if encoding >= 2 { .encoder }
       else if waiting >= max(256 << 10, quality.bitrate / 32) { .backlog }
       else { nil }
@@ -489,14 +530,22 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
 
   // MARK: Quality
 
-  private func change(bitrate: Int, because reason: String) {
+  private func change(
+    bitrate: Int,
+    because reason: String,
+    bypassHold: Bool = false,
+    forceReconfigure: Bool = false
+  ) {
     let now = ContinuousClock.now
     let clamped = min(max(bitrate, Self.minimumBitrate), max(maxBitrate, Self.minimumBitrate))
     var candidate = ladder(for: clamped)
     // A smaller picture or 4:2:0 restarts the capture and looks worse for longer than a short dip in the network, so
-    // they wait until the bitrate has stayed low for five seconds. Going back up is at once.
-    if candidate.tierScale >= ladderScale && (candidate.quality.fullChroma || !quality.fullChroma) { shapeAllowed = now }
-    if measured && now - shapeAllowed < .seconds(5) {
+    // they wait until the bitrate has stayed low for five seconds. Going back up is at once, and explicit `setScale`
+    // bypasses the hold.
+    if bypassHold || (candidate.tierScale >= ladderScale && (candidate.quality.fullChroma || !quality.fullChroma)) {
+      shapeAllowed = now
+    }
+    if !bypassHold, measured && now - shapeAllowed < .seconds(5) {
       let heldTier = max(candidate.tierScale, ladderScale)
       let heldChroma = candidate.quality.fullChroma || quality.fullChroma
       if heldTier != candidate.tierScale || heldChroma != candidate.quality.fullChroma {
@@ -504,8 +553,8 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
       }
     }
     let next = candidate.quality
-    guard next != quality || candidate.tierScale != ladderScale else { return }
-    let reshaped = (next.fullChroma, candidate.tierScale) != (quality.fullChroma, ladderScale)
+    guard next != quality || candidate.tierScale != ladderScale || forceReconfigure else { return }
+    let reshaped = forceReconfigure || (next.fullChroma, candidate.tierScale) != (quality.fullChroma, ladderScale)
     if reshaped { lastReshape = .now }
     log.notice("\(self.quality.summary, privacy: .public) → \(next.summary, privacy: .public)\(reshaped ? ", restarting the capture" : "", privacy: .public): \(reason, privacy: .public)")
     ladderScale = candidate.tierScale
@@ -529,6 +578,11 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
   /// and 1:1 with the display's native 1x pixels on non-HiDPI VMs so `ScreenCaptureKit` never blurs via 2x bilinear
   /// upscaling before encoding.
   private func captureBaseSize() -> (width: Int, height: Int, sourceRect: CGRect) {
+    if let override = baseSizeOverride {
+      let width = max(2, override.width)
+      let height = max(2, override.height)
+      return (width: width, height: height, sourceRect: CGRect(x: 0, y: 0, width: width, height: height))
+    }
     let points = CGDisplayBounds(displayID).size
     let menuBar = CGFloat(menuBarHeight)
     let sourceRect = CGRect(
@@ -560,13 +614,14 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
       Double(base.width * base.height) / Double(max(geometry.width * geometry.height, 1))
     )
     let fast = bitrate >= (quality.fps == 60 ? 2_500_000 : 3_000_000)
-    let tierScale = forcingTierScale ?? {
+    let autoTierScale = forcingTierScale ?? {
       switch bitrate {
       case (ladderScale == 1 ? 1_500_000 : 2_000_000)...: 1.0
       case (ladderScale >= 0.75 ? 700_000 : 1_000_000)...: 0.75
       default: 0.5
       }
     }()
+    let tierScale = min(autoTierScale, clientMaxScale)
     let chromaDown = max(2_500_000, Int((10_000_000 * areaRatio).rounded()))
     let chromaUp = max(4_000_000, Int((16_000_000 * areaRatio).rounded()))
     let fullChroma = fullChromaAllowed && (forcingFullChroma ?? (bitrate >= (quality.fullChroma ? chromaDown : chromaUp)))
@@ -598,6 +653,9 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     }
   }
 
+  /// Lowers `SCStream`'s capture rate directly when the client requests <= 10 fps (e.g. 1–2 fps in PiP) to save CPU/battery.
+  private var captureFPS: Int { maxFrameRate <= 10 ? maxFrameRate : 60 }
+
   private func configuration() -> SCStreamConfiguration {
     let configuration = SCStreamConfiguration()
     let base = captureBaseSize()
@@ -606,7 +664,7 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     configuration.height = max(2, Int(Double(base.height) * ladderScale) & ~1)
     // Everything but the menu bar and the Dock strip, which the phone doesn't show, in the display's points.
     configuration.sourceRect = base.sourceRect
-    configuration.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+    configuration.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, captureFPS)))
     configuration.pixelFormat = switch (quality.fullChroma, highDynamicRange) {
     case (true, _): kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
     case (false, true): kCVPixelFormatType_420YpCbCr10BiPlanarFullRange

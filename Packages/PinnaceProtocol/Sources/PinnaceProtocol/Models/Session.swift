@@ -44,6 +44,58 @@ public enum HostFeature: Int, Codable, Hashable, Sendable {
   case launcher, menuBar, touchBar, textInput, unlock, audio
   /// The Mac has the phone's camera among its own, and may send `captureWanted`.
   case camera
+  /// Dynamic stream rate/scale control (`setMaxFPS`, `setScale`).
+  case dynamicStreamControl
+  /// Rich clipboard image sync (`subscribeClipboardImage`, `fetchClipboardImage`, `setClipboardImage`, `clipboardImage`).
+  case richClipboard
+  /// Bidirectional chunked file transfer (`fileTransferStart/Finish/Cancel`, `fetchHostFiles`, `requestHostFile`, `subscribeHostFiles`).
+  case fileTransfer
+  /// Opt-in window settled signal (`subscribeWindowSettled`, `windowSettled`).
+  case windowSettled
+  /// Bidirectional text clipboard sync (`subscribeClipboard`, `fetchClipboard`, `setClipboard`, `clipboard`).
+  case clipboard
+
+  /// The v0.1.4 baseline features safe to send inside `ControlResponse.hello` to official 0.1.1/0.1.4 clients.
+  public static let baselineV1: [HostFeature] = [
+    .launcher, .menuBar, .touchBar, .textInput, .unlock, .audio, .camera,
+  ]
+
+  /// Encodes extended feature tokens into a `RelayChannel.bottle` reply (`"veil-ext/1:token1,token2,..."`).
+  public static func encodeExtensionBottle(_ features: [HostFeature]) -> String {
+    let tokens = features.compactMap(\.extensionBottleToken)
+    return "\(Relay.extensionProbeText):\(tokens.joined(separator: ","))"
+  }
+
+  /// Decodes a host's `"veil-ext/1:..."` bottle reply into known `HostFeature` values (ignoring unknown future tokens).
+  public static func decodeExtensionBottle(_ text: String) -> [HostFeature]? {
+    let prefix = "\(Relay.extensionProbeText):"
+    guard text.hasPrefix(prefix) else { return nil }
+    let rest = text.dropFirst(prefix.count)
+    if rest.isEmpty { return [] }
+    return rest.split(separator: ",").compactMap { Self.fromExtensionBottleToken(String($0)) }
+  }
+
+  private var extensionBottleToken: String? {
+    switch self {
+    case .dynamicStreamControl: "dynamicStreamControl"
+    case .richClipboard: "richClipboard"
+    case .fileTransfer: "fileTransfer"
+    case .windowSettled: "windowSettled"
+    case .clipboard: "clipboard"
+    case .launcher, .menuBar, .touchBar, .textInput, .unlock, .audio, .camera: nil
+    }
+  }
+
+  private static func fromExtensionBottleToken(_ token: String) -> HostFeature? {
+    switch token {
+    case "dynamicStreamControl": .dynamicStreamControl
+    case "richClipboard": .richClipboard
+    case "fileTransfer": .fileTransfer
+    case "windowSettled": .windowSettled
+    case "clipboard": .clipboard
+    default: nil
+    }
+  }
 }
 
 /// How a session takes part. Only one session operates the Mac at a time; the others watch the same display.

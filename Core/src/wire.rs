@@ -9,8 +9,10 @@ use bytes::{Buf, Bytes, BytesMut};
 pub const VERSION: u8 = 1;
 pub const PREAMBLE: [u8; 4] = [0x42, 0x4E, VERSION, 0x00];
 pub const HEADER_LEN: usize = 5;
-/// The most a video packet or a blob may be; a video packet sent in parts is this long at most once joined.
+/// The most a video packet or a blob from a host may be; a video packet sent in parts is this long at most once joined.
 pub const MAX_PAYLOAD: usize = 16 << 20;
+/// The most a blob payload from an admitted client may be (clipboard images and file chunks).
+pub const MAX_CLIENT_BLOB: usize = 8 << 20;
 /// The most a control payload from a host may be, on the wire and inflated.
 pub const MAX_HOST_CONTROL: usize = 1 << 20;
 /// The most a control payload from a client the host let in (`hello`) may be.
@@ -92,12 +94,16 @@ impl Channel {
     /// Whether `end` ever sends on this channel.
     pub fn sent_by(self, end: Peer) -> bool {
         match self {
-            Channel::Audio | Channel::Blob => end == Peer::Host,
+            Channel::Audio => end == Peer::Host,
             Channel::Input | Channel::Report => end == Peer::Client,
-            // A client's video is its camera.
-            Channel::Video | Channel::VideoPart | Channel::Control | Channel::Ping | Channel::Pong | Channel::Bottle => {
-                true
-            }
+            // A client's video is its camera; an admitted client may also send blobs (images and file chunks).
+            Channel::Video
+            | Channel::VideoPart
+            | Channel::Blob
+            | Channel::Control
+            | Channel::Ping
+            | Channel::Pong
+            | Channel::Bottle => true,
         }
     }
 
@@ -291,6 +297,8 @@ fn inflate(wire: &[u8], limit: usize) -> Result<Bytes, Error> {
 #[derive(Debug)]
 pub struct FrameDecoder {
     from: Peer,
+    /// Whether a client has been admitted (`hello`); hosts are admitted from the start.
+    admitted: bool,
     /// The most a control payload may be now, on the wire and inflated.
     control_limit: usize,
     buffer: BytesMut,
@@ -299,19 +307,20 @@ pub struct FrameDecoder {
 }
 
 impl FrameDecoder {
-    /// A decoder for what `from` sends. A client is held to `MAX_ADMISSION_CONTROL` until `admit`.
+    /// A decoder for what `from` sends. A client is held to `MAX_ADMISSION_CONTROL` and refused blobs until `admit`.
     pub fn new(from: Peer) -> Self {
-        let control_limit = match from {
-            Peer::Client => MAX_ADMISSION_CONTROL,
-            Peer::Host => MAX_HOST_CONTROL,
+        let (admitted, control_limit) = match from {
+            Peer::Client => (false, MAX_ADMISSION_CONTROL),
+            Peer::Host => (true, MAX_HOST_CONTROL),
         };
-        FrameDecoder { from, control_limit, buffer: BytesMut::new(), parts: BytesMut::new() }
+        FrameDecoder { from, admitted, control_limit, buffer: BytesMut::new(), parts: BytesMut::new() }
     }
 
-    /// The host let the client in (`hello`): its control payloads may be `MAX_CLIENT_CONTROL` from here on. Changes
-    /// nothing for a host's.
+    /// The host let the client in (`hello`): its control payloads may be `MAX_CLIENT_CONTROL` and its blobs up to
+    /// `MAX_CLIENT_BLOB` from here on. Changes nothing for a host's.
     pub fn admit(&mut self) {
         if self.from == Peer::Client {
+            self.admitted = true;
             self.control_limit = MAX_CLIENT_CONTROL;
         }
     }
@@ -375,11 +384,17 @@ impl FrameDecoder {
         if deflated && channel != Channel::Control {
             return Err(Error::UnknownChannel(raw));
         }
-        if !channel.sent_by(self.from) {
+        if !channel.sent_by(self.from) || (self.from == Peer::Client && channel == Channel::Blob && !self.admitted) {
             return Err(Error::UnexpectedChannel(channel));
         }
         let length = u32::from_be_bytes([self.buffer[1], self.buffer[2], self.buffer[3], self.buffer[4]]) as usize;
-        check_length(channel, length, self.control_limit)?;
+        if self.from == Peer::Client && channel == Channel::Blob {
+            if length > MAX_CLIENT_BLOB {
+                return Err(Error::Oversize { channel, length });
+            }
+        } else {
+            check_length(channel, length, self.control_limit)?;
+        }
         if matches!(channel, Channel::Video | Channel::VideoPart) && self.parts.len() + length > MAX_PAYLOAD {
             return Err(Error::Oversize { channel: Channel::Video, length: self.parts.len() + length });
         }
@@ -554,6 +569,19 @@ mod tests {
         over(Peer::Client, Channel::Ping, PING_LEN);
         over(Peer::Client, Channel::Pong, PING_LEN);
         over(Peer::Client, Channel::Report, REPORT_LEN);
+
+        // An admitted client's blobs are bounded at `MAX_CLIENT_BLOB`.
+        let mut decoder = client();
+        decoder.admit();
+        decoder.push(&header(Channel::Blob as u8, MAX_CLIENT_BLOB));
+        assert_eq!(decoder.next_frame(), Ok(None));
+        let mut decoder = client();
+        decoder.admit();
+        decoder.push(&header(Channel::Blob as u8, MAX_CLIENT_BLOB + 1));
+        assert_eq!(
+            decoder.next_frame(),
+            Err(Error::Oversize { channel: Channel::Blob, length: MAX_CLIENT_BLOB + 1 })
+        );
     }
 
     #[test]
@@ -593,10 +621,15 @@ mod tests {
 
     #[test]
     fn each_end_sends_only_its_channels() {
-        for channel in [Channel::Audio, Channel::Blob] {
-            assert_eq!(at_header(Peer::Client, channel as u8, 1), Err(Error::UnexpectedChannel(channel)));
-            assert_eq!(at_header(Peer::Host, channel as u8, 1), Ok(None));
-        }
+        assert_eq!(at_header(Peer::Client, Channel::Audio as u8, 1), Err(Error::UnexpectedChannel(Channel::Audio)));
+        assert_eq!(at_header(Peer::Host, Channel::Audio as u8, 1), Ok(None));
+        // Client blobs are refused before admission and accepted once admitted.
+        assert_eq!(at_header(Peer::Client, Channel::Blob as u8, 1), Err(Error::UnexpectedChannel(Channel::Blob)));
+        let mut admitted_client = client();
+        admitted_client.admit();
+        admitted_client.push(&header(Channel::Blob as u8, 1));
+        assert_eq!(admitted_client.next_frame(), Ok(None));
+        assert_eq!(at_header(Peer::Host, Channel::Blob as u8, 1), Ok(None));
         assert_eq!(at_header(Peer::Host, 0x04, 10), Err(Error::UnexpectedChannel(Channel::Input)));
         assert_eq!(at_header(Peer::Host, 0x08, REPORT_LEN), Err(Error::UnexpectedChannel(Channel::Report)));
         assert_eq!(at_header(Peer::Client, 0x04, 10), Ok(None));

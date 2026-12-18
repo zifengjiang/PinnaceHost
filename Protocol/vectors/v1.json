@@ -11,6 +11,12 @@
     },
     {
       "payload" : "04000ce696b0e6a087e7adbee9a1b5ff"
+    },
+    {
+      "payload" : "050006696d675f303189504e47"
+    },
+    {
+      "payload" : "060008786665722d313a30010203"
     }
   ],
   "deflated" : [
@@ -178,6 +184,54 @@
       "direction" : "request"
     },
     {
+      "cbor" : "a11821a10002",
+      "direction" : "request"
+    },
+    {
+      "cbor" : "a11822a100fa3f400000",
+      "direction" : "request"
+    },
+    {
+      "cbor" : "a11823a0",
+      "direction" : "request"
+    },
+    {
+      "cbor" : "a11824a0",
+      "direction" : "request"
+    },
+    {
+      "cbor" : "a11825a100a50065696d675f310169696d6167652f706e67021880031840041840",
+      "direction" : "request"
+    },
+    {
+      "cbor" : "a11826a100a50066786665725f31016970686f746f2e6a706702190400036a696d6167652f6a706567051a00040000",
+      "direction" : "request"
+    },
+    {
+      "cbor" : "a11827a20066786665725f3101784061626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162",
+      "direction" : "request"
+    },
+    {
+      "cbor" : "a11828a10066786665725f31",
+      "direction" : "request"
+    },
+    {
+      "cbor" : "a11829a0",
+      "direction" : "request"
+    },
+    {
+      "cbor" : "a1182aa10066686f73745f31",
+      "direction" : "request"
+    },
+    {
+      "cbor" : "a1182ba0",
+      "direction" : "request"
+    },
+    {
+      "cbor" : "a1182ca0",
+      "direction" : "request"
+    },
+    {
       "cbor" : "a109a300a20019049c011909fc01000200",
       "direction" : "response"
     },
@@ -231,6 +285,46 @@
     },
     {
       "cbor" : "a11823a0",
+      "direction" : "response"
+    },
+    {
+      "cbor" : "a11824a100a50065696d675f310169696d6167652f706e67021880031840041840",
+      "direction" : "response"
+    },
+    {
+      "cbor" : "a11824a0",
+      "direction" : "response"
+    },
+    {
+      "cbor" : "a11825a20066786665725f3101f5",
+      "direction" : "response"
+    },
+    {
+      "cbor" : "a11825a30066786665725f3101f40269746f6f206c61726765",
+      "direction" : "response"
+    },
+    {
+      "cbor" : "a11826a20066786665725f3101190200",
+      "direction" : "response"
+    },
+    {
+      "cbor" : "a11827a30066786665725f310178232f55736572732f6164612f446f776e6c6f6164732f5665696c2f70686f746f2e6a706702784061626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162616261626162",
+      "direction" : "response"
+    },
+    {
+      "cbor" : "a11828a20066786665725f31016963616e63656c6c6564",
+      "direction" : "response"
+    },
+    {
+      "cbor" : "a11829a10081a40066686f73745f3101696e6f7465732e74787402182a051a00040000",
+      "direction" : "response"
+    },
+    {
+      "cbor" : "a1182aa100a40066686f73745f3101696e6f7465732e74787402182a051a00040000",
+      "direction" : "response"
+    },
+    {
+      "cbor" : "a1182ba10086000708090a0b",
       "direction" : "response"
     }
   ],

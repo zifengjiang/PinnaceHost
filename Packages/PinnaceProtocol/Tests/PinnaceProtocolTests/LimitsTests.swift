@@ -23,10 +23,13 @@ import Testing
   }
 
   @Test func eachEndSendsOnlyOnItsChannels() {
-    for channel in [RelayChannel.audio, .blob] {
-      #expect(error(from: .client, header(channel.rawValue, length: 1)) == .unknownChannel(channel.rawValue))
-      #expect(error(from: .host, header(channel.rawValue, length: 1)) == nil)
-    }
+    #expect(error(from: .client, header(RelayChannel.audio.rawValue, length: 1)) == .unknownChannel(RelayChannel.audio.rawValue))
+    #expect(error(from: .host, header(RelayChannel.audio.rawValue, length: 1)) == nil)
+    // Client blobs are refused before admission and accepted up to clientBlobLimit once admitted.
+    #expect(error(from: .client, header(RelayChannel.blob.rawValue, length: 1)) == .unknownChannel(RelayChannel.blob.rawValue))
+    #expect(error(from: .client, header(RelayChannel.blob.rawValue, length: Relay.clientBlobLimit), raising: Relay.clientControlLimit) == nil)
+    #expect(error(from: .client, header(RelayChannel.blob.rawValue, length: Relay.clientBlobLimit + 1), raising: Relay.clientControlLimit) == .frameTooLarge(Relay.clientBlobLimit + 1))
+    #expect(error(from: .host, header(RelayChannel.blob.rawValue, length: 1)) == nil)
     // Video goes both ways: the client's is its camera.
     for channel in [RelayChannel.video, .videoPart] {
       #expect(error(from: .client, header(channel.rawValue, length: 1)) == nil)

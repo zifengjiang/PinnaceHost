@@ -11,7 +11,9 @@ use pinnace_core::transport::{
     Carrier, Connection, Error, Listener, PathKind, accept_stream, connect, connect_quic, connect_stream, connect_tcp,
 };
 use pinnace_core::video::{VideoPacket, keyframe_and_sequence};
-use pinnace_core::wire::{self, BOTTLE, Channel, Frame, MAX_ADMISSION_CONTROL, Peer, SESSION_PING_AFTER, VIDEO_PART};
+use pinnace_core::wire::{
+    self, BOTTLE, Channel, Frame, MAX_ADMISSION_CONTROL, MAX_CLIENT_BLOB, Peer, SESSION_PING_AFTER, VIDEO_PART,
+};
 use tokio::net::TcpListener;
 
 fn loopback() -> SocketAddr {
@@ -200,6 +202,35 @@ async fn a_frame_on_a_channel_its_sender_never_uses_ends_the_connection() {
         }
     };
     assert!(matches!(refused, Error::Wire(wire::Error::UnexpectedChannel(Channel::Input))), "{refused}");
+}
+
+#[tokio::test]
+async fn client_blobs_require_admission_and_respect_limit() {
+    // Unadmitted client sending a blob is rejected immediately.
+    let (mut accepted, connected) = stream_pair(64 * 1024).await;
+    connected.send(Frame::new(Channel::Blob, b"\x05\x00\x01a\x01".to_vec()).unwrap()).await.unwrap();
+    let refused = accepted.recv().await.unwrap_err();
+    assert!(matches!(refused, Error::Wire(wire::Error::UnexpectedChannel(Channel::Blob))), "{refused}");
+
+    // Admitted client sending a blob succeeds on both stream and QUIC carriers.
+    let (mut accepted, connected) = stream_pair(64 * 1024).await;
+    accepted.admit();
+    let client_blob = Frame::new(Channel::Blob, b"\x05\x00\x04img1\x89PNG".to_vec()).unwrap();
+    connected.send(client_blob.clone()).await.unwrap();
+    assert_eq!(accepted.recv().await.unwrap(), client_blob);
+
+    let (_listener, mut accepted, connected) = quic_pair().await;
+    accepted.admit();
+    connected.send(client_blob.clone()).await.unwrap();
+    assert_eq!(accepted.recv().await.unwrap(), client_blob);
+
+    // Admitted client exceeding `MAX_CLIENT_BLOB` is rejected at the frame header.
+    let (mut accepted, connected) = stream_pair(64 * 1024).await;
+    accepted.admit();
+    let too_big = Frame::new(Channel::Blob, vec![0xAA; MAX_CLIENT_BLOB + 1]).unwrap();
+    let _ = connected.send(too_big).await;
+    let refused = accepted.recv().await.unwrap_err();
+    assert!(matches!(refused, Error::Wire(wire::Error::Oversize { channel: Channel::Blob, .. })), "{refused}");
 }
 
 #[tokio::test]

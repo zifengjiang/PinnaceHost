@@ -178,3 +178,120 @@ private let studio: [UInt8] = [0x66, 0x53, 0x74, 0x75, 0x64, 0x69, 0x6F]
     try ControlResponse.decode(Data([0xA1, 0x18, 0x23, 0xA1, 0x00, 0xF6]))
   }
 }
+
+@Test func batchAStreamClipboardFileAndFeatureVectors() throws {
+  // 33: setMaxFPS(fps: 1) -> A1 18 21 A1 00 01
+  let setMaxFPSBytes = Data([0xA1, 0x18, 0x21, 0xA1, 0x00, 0x01])
+  #expect(try CBOREncoder().encode(ControlRequest.setMaxFPS(fps: 1)) == setMaxFPSBytes)
+  #expect(try ControlRequest.decode(setMaxFPSBytes) == .setMaxFPS(fps: 1))
+
+  // 34: setScale(scale: 0.75) -> A1 18 22 A1 00 FA 3F 40 00 00
+  let setScaleBytes = Data([0xA1, 0x18, 0x22, 0xA1, 0x00, 0xFA, 0x3F, 0x40, 0x00, 0x00])
+  #expect(try CBOREncoder().encode(ControlRequest.setScale(scale: 0.75)) == setScaleBytes)
+  #expect(try ControlRequest.decode(setScaleBytes) == .setScale(scale: 0.75))
+
+  // 35, 36, 41, 43, 44 fieldless requests
+  let fieldless: [(ControlRequest, UInt8)] = [
+    (.subscribeClipboardImage, 0x23),
+    (.fetchClipboardImage, 0x24),
+    (.fetchHostFiles, 0x29),
+    (.subscribeHostFiles, 0x2B),
+    (.fetchHostFeatures, 0x2C),
+  ]
+  for (req, code) in fieldless {
+    let bytes = Data([0xA1, 0x18, code, 0xA0])
+    #expect(try CBOREncoder().encode(req) == bytes)
+    #expect(try ControlRequest.decode(bytes) == req)
+    #expect(req.phases == [.session])
+  }
+
+  // 37: setClipboardImage, 36 (response): clipboardImage
+  let img = ClipboardImageInfo(id: "img_1", mime: "image/png", size: 4, width: 2, height: 2)
+  let setImgReq = ControlRequest.setClipboardImage(image: img)
+  #expect(try ControlRequest.decode(CBOREncoder().encode(setImgReq)) == setImgReq)
+  #expect(try CBOREncoder().encode(ControlResponse.clipboardImage(image: nil)) == Data([0xA1, 0x18, 0x24, 0xA0]))
+  #expect(try ControlResponse.decode(Data([0xA1, 0x18, 0x24, 0xA0])) == .clipboardImage(image: nil))
+
+  // 38-40, 42 requests + 37-43 responses round-trip
+  let file = FileTransferInfo(id: "f1", name: "a.txt", size: 10, mime: "text/plain", sha256: nil, chunkSize: 1024)
+  let roundTripRequests: [ControlRequest] = [
+    .setMaxFPS(fps: 2),
+    .setScale(scale: 0.5),
+    .setClipboardImage(image: img),
+    .fileTransferStart(file: file),
+    .fileTransferFinish(id: "f1", sha256: nil),
+    .fileTransferFinish(id: "f1", sha256: String(repeating: "00", count: 32)),
+    .fileTransferCancel(id: "f1"),
+    .requestHostFile(id: "f1"),
+  ]
+  for req in roundTripRequests {
+    #expect(req.phases == [.session])
+    #expect(try ControlRequest.decode(CBOREncoder().encode(req)) == req)
+  }
+
+  let roundTripResponses: [ControlResponse] = [
+    .clipboardImage(image: img),
+    .clipboardImage(image: nil),
+    .fileTransferAck(id: "f1", accepted: true, reason: nil),
+    .fileTransferAck(id: "f1", accepted: false, reason: "denied"),
+    .fileTransferProgress(id: "f1", bytesTransferred: 5),
+    .fileTransferCompleted(id: "f1", savedPath: "/Users/test/Downloads/Veil/a.txt", sha256: "ab"),
+    .fileTransferFailed(id: "f1", reason: "error"),
+    .hostFiles(files: [file]),
+    .fileTransferStart(file: file),
+    .hostFeatures(features: [.launcher, .dynamicStreamControl, .richClipboard, .fileTransfer, .windowSettled, .clipboard]),
+  ]
+  for resp in roundTripResponses {
+    #expect(try ControlResponse.decode(CBOREncoder().encode(resp)) == resp)
+  }
+
+  // 43: hostFeatures exact wire shape
+  let featBytes = Data([0xA1, 0x18, 0x2B, 0xA1, 0x00, 0x83, 0x07, 0x08, 0x09])
+  #expect(try CBOREncoder().encode(ControlResponse.hostFeatures(features: [.dynamicStreamControl, .richClipboard, .fileTransfer])) == featBytes)
+  #expect(try ControlResponse.decode(featBytes) == .hostFeatures(features: [.dynamicStreamControl, .richClipboard, .fileTransfer]))
+}
+
+@Test func officialV014HelloRejectsUnknownFeatureValuesAndAcceptsBaselineV1() throws {
+  enum OfficialV014Feature: Int, Codable {
+    case launcher, menuBar, touchBar, textInput, unlock, audio, camera
+  }
+  struct OfficialV014HostInfo: Codable, Equatable {
+    var computerName: String
+    var platform: HostPlatform
+    var features: [OfficialV014Feature]
+    var controller: String?
+    var locked: MacUser?
+    enum CodingKeys: Int, CodingKey { case computerName, platform, features, controller, locked }
+  }
+  enum OfficialV014Response: Codable, Equatable {
+    case hello(host: OfficialV014HostInfo)
+    private enum CodingKeys: Int, CodingKey { case hello }
+    private enum HelloCodingKeys: Int, CodingKey { case host }
+  }
+
+  let baselinePayload = try CBOREncoder().encode(ControlResponse.hello(host: HostInfo(
+    computerName: "Studio", platform: .macos, features: HostFeature.baselineV1, controller: nil, locked: nil
+  )))
+  let decodedByOfficial = try CBORDecoder().decode(OfficialV014Response.self, from: baselinePayload)
+  #expect(decodedByOfficial == .hello(host: OfficialV014HostInfo(
+    computerName: "Studio", platform: .macos,
+    features: [.launcher, .menuBar, .touchBar, .textInput, .unlock, .audio, .camera],
+    controller: nil, locked: nil
+  )))
+
+  // Confirm sending >= 7 inside hello would fail official 0.1.4 decoding.
+  let extendedHello = try CBOREncoder().encode(ControlResponse.hello(host: HostInfo(
+    computerName: "Studio", platform: .macos, features: HostFeature.baselineV1 + [.dynamicStreamControl], controller: nil, locked: nil
+  )))
+  #expect(throws: (any Error).self) {
+    _ = try CBORDecoder().decode(OfficialV014Response.self, from: extendedHello)
+  }
+
+  // Bottle extension probe/reply round-trips and ignores unknown future tokens.
+  let ext: [HostFeature] = [.dynamicStreamControl, .richClipboard, .fileTransfer, .windowSettled, .clipboard]
+  let bottle = HostFeature.encodeExtensionBottle(ext)
+  #expect(bottle == "veil-ext/1:dynamicStreamControl,richClipboard,fileTransfer,windowSettled,clipboard")
+  #expect(HostFeature.decodeExtensionBottle(bottle) == ext)
+  #expect(HostFeature.decodeExtensionBottle("veil-ext/1:dynamicStreamControl,futureFeatureB") == [.dynamicStreamControl])
+  #expect(HostFeature.decodeExtensionBottle(Relay.bottleText) == nil)
+}

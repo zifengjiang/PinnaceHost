@@ -55,6 +55,7 @@
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
 				Session/ClipboardSync.swift,
+				Session/FileTransferManager.swift,
 				Session/WindowSettler.swift,
 			);
 			target = 0F0000000000000000000001 /* PinnaceHostTests */;

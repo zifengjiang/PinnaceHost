@@ -103,6 +103,34 @@ pub enum Request {
     SetClipboard {
         text: String,
     },
+    SetMaxFps {
+        fps: u32,
+    },
+    SetScale {
+        scale: f64,
+    },
+    SubscribeClipboardImage {},
+    FetchClipboardImage {},
+    SetClipboardImage {
+        image: ClipboardImageInfo,
+    },
+    FileTransferStart {
+        file: FileTransferInfo,
+    },
+    FileTransferFinish {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
+    },
+    FileTransferCancel {
+        id: String,
+    },
+    FetchHostFiles {},
+    RequestHostFile {
+        id: String,
+    },
+    SubscribeHostFiles {},
+    FetchHostFeatures {},
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -217,6 +245,40 @@ pub enum Response {
     Clipboard {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
+    },
+    ClipboardImage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<ClipboardImageInfo>,
+    },
+    FileTransferAck {
+        id: String,
+        accepted: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    FileTransferProgress {
+        id: String,
+        bytes_transferred: u64,
+    },
+    FileTransferCompleted {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saved_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
+    },
+    FileTransferFailed {
+        id: String,
+        reason: String,
+    },
+    HostFiles {
+        files: Vec<FileTransferInfo>,
+    },
+    FileTransferStart {
+        file: FileTransferInfo,
+    },
+    HostFeatures {
+        features: Vec<Feature>,
     },
 }
 
@@ -333,6 +395,36 @@ pub enum Feature {
     Unlock,
     Audio,
     Camera,
+    DynamicStreamControl,
+    RichClipboard,
+    FileTransfer,
+    WindowSettled,
+    Clipboard,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClipboardImageInfo {
+    pub id: String,
+    pub mime: String,
+    pub size: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileTransferInfo {
+    pub id: String,
+    pub name: String,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    pub chunk_size: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -645,6 +737,35 @@ mod tests {
             Request::SubscribeClipboard {},
             Request::FetchClipboard {},
             Request::SetClipboard { text: "hello".into() },
+            Request::SetMaxFps { fps: 2 },
+            Request::SetScale { scale: 0.75 },
+            Request::SubscribeClipboardImage {},
+            Request::FetchClipboardImage {},
+            Request::SetClipboardImage {
+                image: ClipboardImageInfo {
+                    id: "img_1".into(),
+                    mime: "image/png".into(),
+                    size: 128,
+                    width: Some(64),
+                    height: Some(64),
+                },
+            },
+            Request::FileTransferStart {
+                file: FileTransferInfo {
+                    id: "xfer_1".into(),
+                    name: "photo.jpg".into(),
+                    size: 1024,
+                    mime: Some("image/jpeg".into()),
+                    sha256: None,
+                    chunk_size: 262_144,
+                },
+            },
+            Request::FileTransferFinish { id: "xfer_1".into(), sha256: Some("ab".repeat(32)) },
+            Request::FileTransferCancel { id: "xfer_1".into() },
+            Request::FetchHostFiles {},
+            Request::RequestHostFile { id: "host_1".into() },
+            Request::SubscribeHostFiles {},
+            Request::FetchHostFeatures {},
         ]
     }
 
@@ -773,6 +894,55 @@ mod tests {
             Response::WindowSettled { id: 4242, width: 1180, height: 2556 },
             Response::Clipboard { text: Some("hello".into()) },
             Response::Clipboard { text: None },
+            Response::ClipboardImage {
+                image: Some(ClipboardImageInfo {
+                    id: "img_1".into(),
+                    mime: "image/png".into(),
+                    size: 128,
+                    width: Some(64),
+                    height: Some(64),
+                }),
+            },
+            Response::ClipboardImage { image: None },
+            Response::FileTransferAck { id: "xfer_1".into(), accepted: true, reason: None },
+            Response::FileTransferAck { id: "xfer_1".into(), accepted: false, reason: Some("too large".into()) },
+            Response::FileTransferProgress { id: "xfer_1".into(), bytes_transferred: 512 },
+            Response::FileTransferCompleted {
+                id: "xfer_1".into(),
+                saved_path: Some("/Users/ada/Downloads/Veil/photo.jpg".into()),
+                sha256: Some("ab".repeat(32)),
+            },
+            Response::FileTransferFailed { id: "xfer_1".into(), reason: "cancelled".into() },
+            Response::HostFiles {
+                files: vec![FileTransferInfo {
+                    id: "host_1".into(),
+                    name: "notes.txt".into(),
+                    size: 42,
+                    mime: None,
+                    sha256: None,
+                    chunk_size: 262_144,
+                }],
+            },
+            Response::FileTransferStart {
+                file: FileTransferInfo {
+                    id: "host_1".into(),
+                    name: "notes.txt".into(),
+                    size: 42,
+                    mime: None,
+                    sha256: None,
+                    chunk_size: 262_144,
+                },
+            },
+            Response::HostFeatures {
+                features: vec![
+                    Feature::Launcher,
+                    Feature::DynamicStreamControl,
+                    Feature::RichClipboard,
+                    Feature::FileTransfer,
+                    Feature::WindowSettled,
+                    Feature::Clipboard,
+                ],
+            },
         ]
     }
 

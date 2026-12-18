@@ -90,6 +90,22 @@ public enum ControlResponse: Codable, Hashable, Sendable {
   /// Current text of the host pasteboard (nil when none), answering `fetchClipboard` and pushed on change to
   /// connections that sent `subscribeClipboard`.
   case clipboard(text: String?)
+  /// Current image metadata of the host pasteboard (nil when none), followed by `Blob.clipboardImage` when non-nil.
+  case clipboardImage(image: ClipboardImageInfo?)
+  /// Acknowledges `fileTransferStart` from a client, indicating acceptance or refusal reason.
+  case fileTransferAck(id: String, accepted: Bool, reason: String?)
+  /// Reports streaming progress for an active file transfer.
+  case fileTransferProgress(id: String, bytesTransferred: UInt64)
+  /// Reports completion of a file transfer (`savedPath` non-nil on client→host upload; `sha256` hex digest).
+  case fileTransferCompleted(id: String, savedPath: String?, sha256: String?)
+  /// Reports failure or cancellation of a file transfer.
+  case fileTransferFailed(id: String, reason: String)
+  /// Lists files currently offered by the host (from pasteboard or Finder selection).
+  case hostFiles(files: [FileTransferInfo])
+  /// Begins a host→client file download whose chunks follow as `Blob.fileChunk`.
+  case fileTransferStart(file: FileTransferInfo)
+  /// Announces all supported `HostFeature` values (including extended features) on demand or after opt-in probe.
+  case hostFeatures(features: [HostFeature])
 
   /// A message's key is its case's position, and a field's its position in the case, so new ones go at the end.
   private enum CodingKeys: Int, CodingKey {
@@ -98,6 +114,8 @@ public enum ControlResponse: Codable, Hashable, Sendable {
     case launcher, launched, launchFailed, awaitingWindow, noWindowOpened, windowClosed, closeFailed, touchBar
     case touchBarFailed, textInputFocus, textInputMoved, screenLocked, screenUnlocked, unlockFailed
     case captureWanted, requestCameraKeyframe, dockMenu, windowSettled, clipboard
+    case clipboardImage, fileTransferAck, fileTransferProgress, fileTransferCompleted, fileTransferFailed
+    case hostFiles, fileTransferStart, hostFeatures
   }
   private enum HelloCodingKeys: Int, CodingKey { case host }
   private enum PasswordRequiredCodingKeys: Int, CodingKey { case user }
@@ -127,6 +145,14 @@ public enum ControlResponse: Codable, Hashable, Sendable {
   private enum DockMenuCodingKeys: Int, CodingKey { case path, items }
   private enum WindowSettledCodingKeys: Int, CodingKey { case id, width, height }
   private enum ClipboardCodingKeys: Int, CodingKey { case text }
+  private enum ClipboardImageCodingKeys: Int, CodingKey { case image }
+  private enum FileTransferAckCodingKeys: Int, CodingKey { case id, accepted, reason }
+  private enum FileTransferProgressCodingKeys: Int, CodingKey { case id, bytesTransferred }
+  private enum FileTransferCompletedCodingKeys: Int, CodingKey { case id, savedPath, sha256 }
+  private enum FileTransferFailedCodingKeys: Int, CodingKey { case id, reason }
+  private enum HostFilesCodingKeys: Int, CodingKey { case files }
+  private enum FileTransferStartCodingKeys: Int, CodingKey { case file }
+  private enum HostFeaturesCodingKeys: Int, CodingKey { case features }
 }
 
 public enum AuthenticationFailure: Int, Codable, Hashable, Sendable {

@@ -50,4 +50,37 @@ struct BindingTests {
     let again = try Identity.fromDer(certificate: identity.certificate(), privateKey: identity.privateKey())
     #expect(again.key() == identity.key())
   }
+
+  @Test func clientBlobsRequireAdmissionOverQuic() async throws {
+    let host = try Identity.generate()
+    let client = try Identity.generate()
+    let listener = try await Listener.bind(identity: host, port: 0)
+    defer { listener.close() }
+
+    // Unadmitted client sending a blob is rejected by the host.
+    async let accepting1 = listener.accept()
+    let c1 = try await connect(identity: client, host: "localhost", port: listener.port(), hostKey: host.key())
+    let a1 = try await accepting1
+    #expect(try await c1.recv().channel == .bottle)
+    let blobPayload = Data([0x05, 0x00, 0x04]) + Data("img1".utf8) + Data([0x89, 0x50, 0x4E, 0x47])
+    try await c1.send(frame: Frame(channel: .blob, payload: blobPayload))
+    do {
+      _ = try await a1.recv()
+      Issue.record("unadmitted client blob should have failed")
+    } catch is PinnaceError {}
+    a1.close()
+    c1.close()
+
+    // Admitted client sending a blob over QUIC succeeds.
+    async let accepting2 = listener.accept()
+    let c2 = try await connect(identity: client, host: "localhost", port: listener.port(), hostKey: host.key())
+    let a2 = try await accepting2
+    #expect(try await c2.recv().channel == .bottle)
+    a2.admit()
+    let clientBlob = Frame(channel: .blob, payload: blobPayload)
+    try await c2.send(frame: clientBlob)
+    #expect(try await a2.recv() == clientBlob)
+    a2.close()
+    c2.close()
+  }
 }

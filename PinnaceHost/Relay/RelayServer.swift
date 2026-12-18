@@ -5,6 +5,7 @@ import os
 import PinnaceCore
 import PinnaceHostKit
 import PinnaceProtocol
+import Synchronization
 
 private nonisolated let log = Logger.host("RelayServer")
 
@@ -25,6 +26,8 @@ final class RelayServer {
   private let trust: DeviceTrust
   /// What the host tells the client with `key`.
   private let capabilities: @MainActor @Sendable (String) async -> HostInfo
+  /// Extended features announced only via `"veil-ext/1"` bottle probe or `fetchHostFeatures`/`hostFeatures`.
+  private let extendedFeatures: [HostFeature]
   /// Begins a session with a role, for the client with the key given.
   private let onBeginSession: @MainActor (UUID, SessionOptions, SessionRole, String) async throws -> SessionStart
   /// Resizes the display; `displayResized(to:)` tells every session.
@@ -32,6 +35,8 @@ final class RelayServer {
   private let onEndSession: @MainActor (UUID) async -> Void
   private let onInput: @MainActor (UUID, RelayInput) async -> Void
   private let onControl: @MainActor (UUID, ControlRequest, Reply) async -> Void
+  private let onTransferControl: @Sendable (UUID, ControlRequest) -> Void
+  private let onBlob: @Sendable (UUID, Blob) -> Void
   private let onStateChange: (UInt16?, String?) -> Void
   private var listener: Listener?
   private var tailnet: Tailnet?
@@ -39,26 +44,33 @@ final class RelayServer {
   private var serving: Task<Void, Never>?
   private var service: NetService?
   private var sessions: [UUID: RelaySession] = [:]
+  private nonisolated let sessionRegistry = Mutex<[UUID: RelaySession]>([:])
   /// The connections not let in yet, oldest first, and where each came from: see `accept(_:)`.
   private var unadmitted: [(id: UUID, source: String)] = []
 
   init(
     trust: DeviceTrust,
     capabilities: @escaping @MainActor @Sendable (String) async -> HostInfo,
+    extendedFeatures: [HostFeature],
     onBeginSession: @escaping @MainActor (UUID, SessionOptions, SessionRole, String) async throws -> SessionStart,
     onResize: @escaping @MainActor (UUID, DisplaySize) async -> Void,
     onEndSession: @escaping @MainActor (UUID) async -> Void,
     onInput: @escaping @MainActor (UUID, RelayInput) async -> Void,
     onControl: @escaping @MainActor (UUID, ControlRequest, Reply) async -> Void,
+    onTransferControl: @escaping @Sendable (UUID, ControlRequest) -> Void,
+    onBlob: @escaping @Sendable (UUID, Blob) -> Void,
     onStateChange: @escaping (UInt16?, String?) -> Void
   ) {
     self.trust = trust
     self.capabilities = capabilities
+    self.extendedFeatures = extendedFeatures
     self.onBeginSession = onBeginSession
     self.onResize = onResize
     self.onEndSession = onEndSession
     self.onInput = onInput
     self.onControl = onControl
+    self.onTransferControl = onTransferControl
+    self.onBlob = onBlob
     self.onStateChange = onStateChange
   }
 
@@ -79,6 +91,7 @@ final class RelayServer {
     advertise(pairing: false)
     sessions.values.forEach { $0.cancel() }
     sessions.removeAll()
+    sessionRegistry.withLock { $0.removeAll() }
   }
 
   /// Attaches or detaches the embedded Tailscale node so overlay connections on UDP 5988 enter `accept()`.
@@ -151,8 +164,15 @@ final class RelayServer {
   }
 
   /// Sends a control message to session `id`'s client, if it is still connected.
-  func send(_ response: ControlResponse, to id: UUID) {
-    sessions[id]?.send(response)
+  nonisolated func send(_ response: ControlResponse, to id: UUID) {
+    let session = sessionRegistry.withLock { $0[id] }
+    session?.send(response)
+  }
+
+  /// Sends a blob to session `id`'s client, if it is still connected.
+  nonisolated func send(_ blob: Blob, to id: UUID) {
+    let session = sessionRegistry.withLock { $0[id] }
+    session?.send(blob)
   }
 
   /// Tells every stream that the display's points changed, so it crops the display anew.
@@ -187,6 +207,7 @@ final class RelayServer {
       source: source,
       trust: trust,
       capabilities: capabilities,
+      extendedFeatures: extendedFeatures,
       onBeginSession: { [weak self] options, role, key in
         guard let self else { throw CancellationError() }
         return try await self.onBeginSession(id, options, role, key)
@@ -194,6 +215,8 @@ final class RelayServer {
       onResize: { [weak self] geometry in await self?.onResize(id, geometry) },
       onInput: { [weak self] input in await self?.onInput(id, input) },
       onControl: { [weak self] request, reply in await self?.onControl(id, request, reply) },
+      onTransferControl: { [onTransferControl] request in onTransferControl(id, request) },
+      onBlob: { [onBlob] blob in onBlob(id, blob) },
       onAdmitted: { [weak self] in
         Task { @MainActor [weak self] in self?.unadmitted.removeAll { $0.id == id } }
       },
@@ -202,11 +225,13 @@ final class RelayServer {
           guard let self else { return }
           self.unadmitted.removeAll { $0.id == id }
           self.sessions.removeValue(forKey: id)
+          _ = self.sessionRegistry.withLock { $0.removeValue(forKey: id) }
           if started { await self.onEndSession(id) }
         }
       }
     )
     sessions[id] = session
+    sessionRegistry.withLock { $0[id] = session }
     session.start()
   }
 }

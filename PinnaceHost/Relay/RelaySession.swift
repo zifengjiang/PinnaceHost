@@ -59,6 +59,7 @@ nonisolated final class RelaySession: @unchecked Sendable {
   /// This Mac's key, which goes into the pairing commitments.
   private let hostKey: String
   private let capabilities: @MainActor @Sendable (String) async -> HostInfo
+  private let extendedFeatures: [HostFeature]
   /// Which phones may connect, and pairing with the ones that may not yet.
   private let trust: DeviceTrust
   private let onBeginSession: @MainActor @Sendable (SessionOptions, SessionRole, String) async throws -> RelayServer.SessionStart
@@ -66,6 +67,10 @@ nonisolated final class RelaySession: @unchecked Sendable {
   /// Handles a request after the session is ready; replies may come any number of times, and are dropped once the
   /// client has gone.
   private let onControl: @MainActor @Sendable (ControlRequest, Reply) async -> Void
+  /// Synchronously handles ordered transfer/image control requests on the session queue so they stay FIFO with `.blob`.
+  private let onTransferControl: @Sendable (ControlRequest) -> Void
+  /// Synchronously handles inbound client `.blob` frames on the session queue.
+  private let onBlob: @Sendable (Blob) -> Void
   /// Called once the phone is let in, when it stops counting toward `Relay.maxUnadmitted`.
   private let onAdmitted: @Sendable () -> Void
   private let onFinished: @Sendable (Bool) -> Void
@@ -87,6 +92,10 @@ nonisolated final class RelaySession: @unchecked Sendable {
   private var streamer: ScreenStreamer?
   /// Set once `captureWanted` asked for the phone's camera: its video before then is a protocol error.
   private var cameraAsked = false
+  /// Set once a fork-aware client sends `"veil-ext/1"` on `RelayChannel.bottle`.
+  private var extensionProbeReceived = false
+  /// Set once `ControlResponse.hostFeatures` has been sent to this connection.
+  private var sentHostFeatures = false
 
   /// Outbound frames waiting for the connection. One is handed over at a time, the most urgent first.
   private var outbox: [(frame: Frame, kind: Kind)] = []
@@ -103,10 +112,13 @@ nonisolated final class RelaySession: @unchecked Sendable {
     source: String,
     trust: DeviceTrust,
     capabilities: @escaping @MainActor @Sendable (String) async -> HostInfo,
+    extendedFeatures: [HostFeature],
     onBeginSession: @escaping @MainActor @Sendable (SessionOptions, SessionRole, String) async throws -> RelayServer.SessionStart,
     onResize: @escaping @MainActor @Sendable (DisplaySize) async -> Void,
     onInput: @escaping @MainActor @Sendable (RelayInput) async -> Void,
     onControl: @escaping @MainActor @Sendable (ControlRequest, Reply) async -> Void,
+    onTransferControl: @escaping @Sendable (ControlRequest) -> Void,
+    onBlob: @escaping @Sendable (Blob) -> Void,
     onAdmitted: @escaping @Sendable () -> Void,
     onFinished: @escaping @Sendable (Bool) -> Void
   ) {
@@ -117,9 +129,12 @@ nonisolated final class RelaySession: @unchecked Sendable {
     hostKey = trust.identity.key
     self.trust = trust
     self.capabilities = capabilities
+    self.extendedFeatures = extendedFeatures
     self.onBeginSession = onBeginSession
     self.onResize = onResize
     self.onControl = onControl
+    self.onTransferControl = onTransferControl
+    self.onBlob = onBlob
     self.onAdmitted = onAdmitted
     self.onFinished = onFinished
     let (inputs, input) = AsyncStream.makeStream(of: RelayInput.self)
@@ -226,9 +241,34 @@ nonisolated final class RelaySession: @unchecked Sendable {
       // The phone's camera, which the core has put back together from its parts.
       guard cameraAsked, let packet = try? VideoPacket(frame.payload) else { return unreadable(frame) }
       CameraFeed.shared.decode(packet, from: id)
-    case .pong, .bottle:
+    case .pong:
       return
-    case .ping, .videoPart, .audio, .blob:
+    case .bottle:
+      if case .admitted = admission,
+         let text = String(validating: frame.payload, as: UTF8.self),
+         text == Relay.extensionProbeText {
+        extensionProbeReceived = true
+        if !sessionReady {
+          let replyText = HostFeature.encodeExtensionBottle(extendedFeatures)
+          enqueue(Frame(channel: .bottle, payload: Data(replyText.utf8)), kind: .control)
+        } else if !sentHostFeatures {
+          sentHostFeatures = true
+          sendControl(.hostFeatures(features: HostFeature.baselineV1 + extendedFeatures))
+        }
+      }
+      return
+    case .blob:
+      guard sessionReady,
+            frame.payload.count <= Relay.clientBlobLimit,
+            let blob = try? Blob(frame.payload)
+      else { return unreadable(frame) }
+      switch blob {
+      case .clipboardImage, .fileChunk:
+        onBlob(blob)
+      case .appIcon, .windowThumbnail, .preview, .touchBarPreview:
+        return unreadable(frame)
+      }
+    case .ping, .videoPart, .audio:
       // The core answers pings and refuses these from a phone.
       return unreadable(frame)
     }
@@ -326,6 +366,15 @@ nonisolated final class RelaySession: @unchecked Sendable {
       streamer?.setFitsContent(fits)
     case .setAudio(let on):
       streamer?.setAudio(on)
+    case .setMaxFPS(let fps):
+      streamer?.setMaxFrameRate(fps)
+    case .setScale(let scale):
+      streamer?.setScale(scale)
+    case .fetchHostFeatures:
+      sentHostFeatures = true
+      sendControl(.hostFeatures(features: HostFeature.baselineV1 + extendedFeatures))
+    case .setClipboardImage, .fileTransferStart, .fileTransferFinish, .fileTransferCancel:
+      onTransferControl(request)
     case .text(let text):
       input.yield(.text(text))
     case .captureFailed(let reason):
@@ -557,6 +606,10 @@ nonisolated final class RelaySession: @unchecked Sendable {
       }
     } else {
       sendControl(.screenUnlocked)
+    }
+    if extensionProbeReceived && !sentHostFeatures {
+      sentHostFeatures = true
+      sendControl(.hostFeatures(features: HostFeature.baselineV1 + extendedFeatures))
     }
     let streamer = ScreenStreamer(
       displayID: start.displayID,

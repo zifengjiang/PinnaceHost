@@ -6,11 +6,31 @@ import Observation
 import OSLog
 import PinnaceHostKit
 import PinnaceProtocol
+import Synchronization
+import UserNotifications
 
 private let log = Logger.host("AppLauncher")
 /// Session ends and how long giving the Mac back takes, at notice level so they're kept on disk:
 /// `log show --last 1h --predicate 'category == "Session" OR category == "AppLauncher"'`.
 private let sessionLog = Logger.host("Session")
+
+private nonisolated final class RelayRouter: Sendable {
+  private let server = Mutex<RelayServer?>(nil)
+
+  func attach(_ server: RelayServer) {
+    self.server.withLock { $0 = server }
+  }
+
+  func send(_ response: ControlResponse, to id: UUID) {
+    let target = server.withLock { $0 }
+    target?.send(response, to: id)
+  }
+
+  func send(_ blob: Blob, to id: UUID) {
+    let target = server.withLock { $0 }
+    target?.send(blob, to: id)
+  }
+}
 
 /// Runs the relay and the sessions phones begin over it: who watches the stage and who operates the Mac, the stage
 /// itself and its spare, the privacy screen, and keeping the Mac awake. What happens on the stage is `StageWindows`'s,
@@ -35,8 +55,11 @@ final class HostModel {
   @ObservationIgnored private var windows: StageWindows!
   /// Tracks target windows on a background queue and sends `windowSettled` to subscribed connections.
   @ObservationIgnored private var windowSettler: WindowSettler!
-  /// Polls the Mac pasteboard for subscribed connections and serves `fetchClipboard` / `setClipboard`.
-  @ObservationIgnored private var clipboardSync: ClipboardSync!
+  /// Polls the Mac pasteboard for subscribed connections and serves `fetchClipboard*` / `setClipboard*`.
+  @ObservationIgnored private nonisolated let clipboardSync: ClipboardSync
+  /// Streams bidirectional chunked file transfers between clients and `~/Downloads/Veil/`.
+  @ObservationIgnored private nonisolated let fileTransfers: FileTransferManager
+  @ObservationIgnored private nonisolated let relayRouter = RelayRouter()
   /// The frontmost app's menu bar, Touch Bar and text input, for the phones.
   @ObservationIgnored private var frontApp: FrontAppFeed!
   /// Makes `stage` while sessions begin without one; they all wait for it.
@@ -80,15 +103,20 @@ final class HostModel {
   init() {
     trust = DeviceIdentity.load(tag: (Bundle.main.bundleIdentifier ?? "PinnaceHost") + ".identity")
       .map(DeviceTrust.init(identity:))
-    windowSettler = WindowSettler { [weak self] response, sessionID in
-      Task { @MainActor [weak self] in
-        self?.relayServer?.send(response, to: sessionID)
-      }
-    }
-    clipboardSync = ClipboardSync { [weak self] response, sessionID in
-      Task { @MainActor [weak self] in
-        self?.relayServer?.send(response, to: sessionID)
-      }
+    let router = relayRouter
+    let fileTransfers = FileTransferManager(
+      sendControl: { response, sessionID in router.send(response, to: sessionID) },
+      sendBlob: { blob, sessionID in router.send(blob, to: sessionID) },
+      notifyReceived: { url, name in HostModel.postFileReceivedNotification(filename: name, destinationURL: url) }
+    )
+    self.fileTransfers = fileTransfers
+    self.clipboardSync = ClipboardSync(
+      send: { response, sessionID in router.send(response, to: sessionID) },
+      sendBlob: { blob, sessionID in router.send(blob, to: sessionID) },
+      onClipboardFilesChanged: { urls, sessions in fileTransfers.pushClipboardFiles(urls, to: sessions) }
+    )
+    windowSettler = WindowSettler { response, sessionID in
+      router.send(response, to: sessionID)
     }
     windows = StageWindows(
       stage: { [weak self] in self?.stage },
@@ -304,6 +332,7 @@ final class HostModel {
   func endSession(id: UUID) async {
     windowSettler.unsubscribe(session: id)
     clipboardSync.unsubscribe(session: id)
+    fileTransfers.sessionEnded(sessionID: id)
     guard viewers.removeValue(forKey: id) != nil else {
       startingSessions.remove(id)
       return
@@ -389,6 +418,22 @@ final class HostModel {
       return reply(.clipboard(text: clipboardSync.currentText()))
     case .setClipboard(let text):
       return clipboardSync.write(text: text)
+    case .subscribeClipboardImage:
+      return clipboardSync.subscribeImage(session: id)
+    case .fetchClipboardImage:
+      if let (info, data) = clipboardSync.currentImage() {
+        reply(.clipboardImage(image: info))
+        reply.blob(.clipboardImage(id: info.id, data: data))
+      } else {
+        reply(.clipboardImage(image: nil))
+      }
+      return
+    case .fetchHostFiles:
+      return fileTransfers.fetchHostFiles(for: id)
+    case .requestHostFile(let fileID):
+      return fileTransfers.requestHostFile(id: fileID, for: id)
+    case .subscribeHostFiles:
+      return clipboardSync.subscribeFiles(session: id)
     default:
       break
     }
@@ -473,6 +518,53 @@ final class HostModel {
     }
   }
 
+  private nonisolated func handleTransferControl(_ request: ControlRequest, from id: UUID) {
+    switch request {
+    case .setClipboardImage(let image):
+      clipboardSync.prepareIncomingImage(image, from: id)
+    case .fileTransferStart(let file):
+      fileTransfers.startUpload(file, from: id)
+    case .fileTransferFinish(let transferID, let sha256):
+      fileTransfers.finishUpload(id: transferID, sha256: sha256, from: id)
+    case .fileTransferCancel(let transferID):
+      fileTransfers.cancel(id: transferID, from: id)
+    default:
+      break
+    }
+  }
+
+  private nonisolated func handleIncomingBlob(_ blob: Blob, from id: UUID) {
+    switch blob {
+    case .clipboardImage(let imageID, let data):
+      clipboardSync.receiveImageBlob(id: imageID, data: data, from: id)
+    case .fileChunk(let transferID, let chunkIndex, let data):
+      fileTransfers.receiveChunk(transferID: transferID, chunkIndex: chunkIndex, data: data, from: id)
+    case .appIcon, .windowThumbnail, .preview, .touchBarPreview:
+      break
+    }
+  }
+
+  private nonisolated static func postFileReceivedNotification(filename: String, destinationURL: URL) {
+    guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+    let center = UNUserNotificationCenter.current()
+    Task {
+      let settings = await center.notificationSettings()
+      if settings.authorizationStatus == .notDetermined {
+        _ = try? await center.requestAuthorization(options: [.alert, .sound])
+      }
+      let content = UNMutableNotificationContent()
+      content.title = "已收到来自手机的文件"
+      content.body = "\(filename) 已保存到 \(destinationURL.deletingLastPathComponent().lastPathComponent)"
+      content.sound = .default
+      let request = UNNotificationRequest(
+        identifier: "veil.file.\(UUID().uuidString)",
+        content: content,
+        trigger: nil
+      )
+      try? await center.add(request)
+    }
+  }
+
   private func startRelay(trust: DeviceTrust) {
     // A relay that can't start says why through onStateChange.
     let server = RelayServer(
@@ -482,11 +574,12 @@ final class HostModel {
         let operating = self?.controller.flatMap { self?.viewers[$0] }
         return HostInfo(
           computerName: LocalMac.name, platform: .macos,
-          features: [.launcher, .menuBar, .touchBar, .textInput, .unlock, .audio, .camera],
+          features: HostFeature.baselineV1,
           controller: operating?.key == key ? nil : operating?.name,
           locked: ScreenLock.isLocked ? await LocalMac.user() : nil
         )
       },
+      extendedFeatures: [.dynamicStreamControl, .richClipboard, .fileTransfer, .windowSettled, .clipboard],
       onBeginSession: { [weak self] id, options, role, key in
         guard let self else { throw CancellationError() }
         return try await self.beginSession(id: id, options: options, role: role, key: key)
@@ -495,11 +588,14 @@ final class HostModel {
       onEndSession: { [weak self] id in await self?.endSession(id: id) },
       onInput: { [weak self] id, input in self?.handleInput(input, from: id) },
       onControl: { [weak self] id, request, reply in await self?.handleControl(request, from: id, reply: reply) },
+      onTransferControl: { [weak self] id, request in self?.handleTransferControl(request, from: id) },
+      onBlob: { [weak self] id, blob in self?.handleIncomingBlob(blob, from: id) },
       onStateChange: { [weak self] port, failure in
         self?.relayPort = port
         self?.relayFailure = failure
       }
     )
+    relayRouter.attach(server)
     relayServer = server
     server.start()
   }

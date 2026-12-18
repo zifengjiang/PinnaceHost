@@ -90,6 +90,30 @@ public enum ControlRequest: Codable, Hashable, Sendable {
   case fetchClipboard
   /// Writes `text` to the host's general pasteboard.
   case setClipboard(text: String)
+  /// Dynamically caps the encoder frame rate (1–60 fps, e.g. 1–2 fps in PiP) while the session runs.
+  case setMaxFPS(fps: Int)
+  /// Dynamically scales the encoded video dimensions (0.25–1.0) without resizing the virtual display.
+  case setScale(scale: Double)
+  /// Opts this connection in to `clipboardImage` notifications when the host pasteboard image changes.
+  case subscribeClipboardImage
+  /// Asks for the host pasteboard's current image, answered with `clipboardImage(image:)` and `Blob.clipboardImage`.
+  case fetchClipboardImage
+  /// Announces an incoming clipboard image whose payload arrives immediately after as `Blob.clipboardImage`.
+  case setClipboardImage(image: ClipboardImageInfo)
+  /// Begins a chunked file upload from the client to the host (`~/Downloads/Veil/`).
+  case fileTransferStart(file: FileTransferInfo)
+  /// Finalizes an uploaded file once all chunks have been sent, optionally carrying its lowercase hex SHA-256.
+  case fileTransferFinish(id: String, sha256: String?)
+  /// Cancels an active file upload or download transfer by ID.
+  case fileTransferCancel(id: String)
+  /// Asks for the list of files currently available on the host (from pasteboard or Finder selection).
+  case fetchHostFiles
+  /// Requests the host to stream the offered file `id` to the client in `Blob.fileChunk` frames.
+  case requestHostFile(id: String)
+  /// Opts this connection in to `hostFiles` updates when the host pasteboard changes to contain files.
+  case subscribeHostFiles
+  /// Asks the host to send `ControlResponse.hostFeatures` announcing all supported features (including extensions).
+  case fetchHostFeatures
 
   /// A message's key is its case's position, and a field's its position in the case, so new ones go at the end.
   private enum CodingKeys: Int, CodingKey {
@@ -98,6 +122,9 @@ public enum ControlRequest: Codable, Hashable, Sendable {
     case pressMenuItem, fetchTouchBar, pressTouchBarItem, fetchLauncher, openApp, showWindow, closeWindow, unlock
     case setAudio, captureFailed, fetchDockMenu, pressDockMenuItem, setTouchBarValue, subscribeWindowSettled
     case subscribeClipboard, fetchClipboard, setClipboard
+    case setMaxFPS, setScale, subscribeClipboardImage, fetchClipboardImage, setClipboardImage
+    case fileTransferStart, fileTransferFinish, fileTransferCancel, fetchHostFiles, requestHostFile, subscribeHostFiles
+    case fetchHostFeatures
   }
   private enum RequestCodeCodingKeys: Int, CodingKey { case client }
   private enum PasskeyCommitCodingKeys: Int, CodingKey { case round, commitment }
@@ -122,6 +149,13 @@ public enum ControlRequest: Codable, Hashable, Sendable {
   private enum PressDockMenuItemCodingKeys: Int, CodingKey { case path, item }
   private enum SetTouchBarValueCodingKeys: Int, CodingKey { case pid, path, value }
   private enum SetClipboardCodingKeys: Int, CodingKey { case text }
+  private enum SetMaxFPSCodingKeys: Int, CodingKey { case fps }
+  private enum SetScaleCodingKeys: Int, CodingKey { case scale }
+  private enum SetClipboardImageCodingKeys: Int, CodingKey { case image }
+  private enum FileTransferStartCodingKeys: Int, CodingKey { case file }
+  private enum FileTransferFinishCodingKeys: Int, CodingKey { case id, sha256 }
+  private enum FileTransferCancelCodingKeys: Int, CodingKey { case id }
+  private enum RequestHostFileCodingKeys: Int, CodingKey { case id }
 
   /// The phases this request may be sent in. A request outside them is a protocol violation.
   public var phases: Set<RelayPhase> {
@@ -134,7 +168,10 @@ public enum ControlRequest: Codable, Hashable, Sendable {
       .fetchMenuBar, .fetchMenu, .pressMenuItem, .fetchTouchBar, .pressTouchBarItem, .setTouchBarValue, .fetchLauncher,
       .openApp, .showWindow, .closeWindow, .unlock, .setAudio, .captureFailed,
       .fetchDockMenu, .pressDockMenuItem, .subscribeWindowSettled,
-      .subscribeClipboard, .fetchClipboard, .setClipboard: [.session]
+      .subscribeClipboard, .fetchClipboard, .setClipboard,
+      .setMaxFPS, .setScale, .subscribeClipboardImage, .fetchClipboardImage, .setClipboardImage,
+      .fileTransferStart, .fileTransferFinish, .fileTransferCancel, .fetchHostFiles, .requestHostFile, .subscribeHostFiles,
+      .fetchHostFeatures: [.session]
     }
   }
 }

@@ -12,6 +12,17 @@ public enum Relay {
   public static let bottleText = "BN · fair winds — Bitnil"
   /// The longest video packet or blob. A 4:4:4 keyframe of a large display at a LAN bitrate runs to a few megabytes.
   public static let maxFrameSize = 16 << 20
+  /// The longest blob payload an admitted client may send (clipboard images and file chunks).
+  public static let clientBlobLimit = 8 << 20
+  /// The longest individual file chunk a peer may send in a `fileChunk` blob.
+  public static let maxFileChunkSize = 1 << 20
+  /// The default chunk size used when streaming files from host to client.
+  public static let defaultFileChunkSize = 256 << 10
+  /// The maximum total file size accepted for a single file transfer (512 MiB).
+  public static let maxFileTransferSize: UInt64 = 512 << 20
+  /// The opt-in `RelayChannel.bottle` probe a fork-aware client sends to discover extended `HostFeature`s
+  /// without changing `ControlResponse.hello` for older official clients.
+  public static let extensionProbeText = "veil-ext/1"
   /// How long the parts of a video packet are on a stream, where a frame holds up every other until its last byte:
   /// about a TLS record, so sound and replies wait behind a few milliseconds of video at most.
   public static let videoPartSize = 16 << 10

@@ -38,12 +38,13 @@ extension RelayChannel {
     case (.control, .host): 1 << 20
     case (.control, .client): Relay.clientControlLimit
     case (.video, _), (.blob, .host): Relay.maxFrameSize
+    case (.blob, .client): Relay.clientBlobLimit
     case (.videoPart, _), (.audio, .host): 64 << 10
     case (.input, .client): 18
     case (.report, .client): 24
     case (.ping, _), (.pong, _): 8
     case (.bottle, _): 256
-    case (.audio, .client), (.blob, .client), (.input, .host), (.report, .host): nil
+    case (.audio, .client), (.input, .host), (.report, .host): nil
     }
   }
 
@@ -200,6 +201,10 @@ public struct RelayFrameParser: Sendable {
     guard let channel = RelayChannel(rawValue: rawChannel & ~Relay.deflateFlag), !deflated || channel == .control,
           let channelLimit = channel.limit(from: peer)
     else { throw .unknownChannel(rawChannel) }
+    // Client-to-host blobs are only accepted after the client has been admitted (`hello`).
+    if peer == .client && channel == .blob && controlLimit <= Relay.admissionControlLimit {
+      throw .unknownChannel(rawChannel)
+    }
     let limit = channel == .control ? controlLimit : channelLimit
     let length = Int(
       UInt32(buffer[base + 1]) << 24

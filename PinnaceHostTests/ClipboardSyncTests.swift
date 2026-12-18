@@ -237,4 +237,156 @@ nonisolated struct ClipboardSyncTests {
     #expect(emitted.withLock { $0.count } == 1)
     #expect(pasteboard.snapshot().pollReads == readsAfterUnsubscribe)
   }
+
+  @Test("Image subscription pushes only to image subscribers, deduplicates, and avoids echo")
+  func imageSyncPushesDeduplicatesAndDoesNotEcho() async throws {
+    final class FakeRichPasteboard: @unchecked Sendable {
+      struct State {
+        var changeCount = 1
+        var text: String?
+        var image: ClipboardSync.ImagePayload?
+        var fileURLs: [URL] = []
+        var imageWrites: [(Data, String)] = []
+      }
+
+      private let state = Mutex(State())
+
+      func changeCount() -> Int { state.withLock { $0.changeCount } }
+      func text() -> String? { state.withLock { $0.text } }
+      func image() -> ClipboardSync.ImagePayload? { state.withLock { $0.image } }
+      func fileURLs() -> [URL] { state.withLock { $0.fileURLs } }
+
+      func writeImage(_ data: Data, _ mime: String) -> Bool {
+        state.withLock {
+          $0.changeCount += 1
+          $0.image = ClipboardSync.ImagePayload(mime: mime, data: data, width: 2, height: 2)
+          $0.imageWrites.append((data, mime))
+          return true
+        }
+      }
+
+      func setExternalImage(_ image: ClipboardSync.ImagePayload?) {
+        state.withLock {
+          $0.changeCount += 1
+          $0.image = image
+        }
+      }
+
+      func setExternalFiles(_ urls: [URL]) {
+        state.withLock {
+          $0.changeCount += 1
+          $0.fileURLs = urls
+        }
+      }
+
+      func writesCount() -> Int { state.withLock { $0.imageWrites.count } }
+    }
+
+    let pngHeader = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02])
+    let jpegHeader = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10])
+    #expect(ClipboardSync.hasValidImageMagic(pngHeader, mime: "image/png"))
+    #expect(!ClipboardSync.hasValidImageMagic(jpegHeader, mime: "image/png"))
+    #expect(ClipboardSync.hasValidImageMagic(jpegHeader, mime: "image/jpeg"))
+
+    let pasteboard = FakeRichPasteboard()
+    let textSession = UUID()
+    let imageSession = UUID()
+    let fileSession = UUID()
+    let queue = DispatchQueue(label: "test.clipboard.rich")
+    struct EmittedBlob: Equatable, Sendable {
+      var sessionID: UUID
+      var blob: Blob
+    }
+    let emittedControls = Mutex<[EmittedEvent]>([])
+    let emittedBlobs = Mutex<[EmittedBlob]>([])
+    let pushedFiles = Mutex<[([URL], Set<UUID>)]>([])
+    let (events, continuation) = AsyncStream.makeStream(of: Void.self)
+
+    let sync = ClipboardSync(
+      queue: queue,
+      pollInterval: .milliseconds(15),
+      maxImageBytes: 64,
+      readChangeCount: { pasteboard.changeCount() },
+      readString: { pasteboard.text() },
+      writeString: { _ in },
+      readImage: { pasteboard.image() },
+      writeImage: { pasteboard.writeImage($0, $1) },
+      readFileURLs: { pasteboard.fileURLs() },
+      send: { response, recipient in
+        emittedControls.withLock { $0.append(EmittedEvent(sessionID: recipient, response: response)) }
+      },
+      sendBlob: { blob, recipient in
+        emittedBlobs.withLock { $0.append(EmittedBlob(sessionID: recipient, blob: blob)) }
+        continuation.yield()
+      },
+      onClipboardFilesChanged: { urls, recipients in
+        pushedFiles.withLock { $0.append((urls, recipients)) }
+        continuation.yield()
+      }
+    )
+
+    sync.subscribe(session: textSession)
+    sync.subscribeImage(session: imageSession)
+    sync.subscribeFiles(session: fileSession)
+    queue.sync {}
+
+    // External image pushes only to imageSession.
+    let img1 = ClipboardSync.ImagePayload(mime: "image/png", data: pngHeader, width: 10, height: 10)
+    pasteboard.setExternalImage(img1)
+    var iterator = events.makeAsyncIterator()
+    _ = await iterator.next()
+
+    let controls = emittedControls.withLock { $0 }
+    let blobs = emittedBlobs.withLock { $0 }
+    #expect(controls.count == 1)
+    #expect(controls[0].sessionID == imageSession)
+    guard case .clipboardImage(let info?) = controls[0].response else {
+      Issue.record("Expected clipboardImage response")
+      return
+    }
+    #expect(info.mime == "image/png")
+    #expect(info.size == UInt32(pngHeader.count))
+    #expect(blobs == [EmittedBlob(sessionID: imageSession, blob: .clipboardImage(id: info.id, data: pngHeader))])
+
+    // Identical image changeCount bump does not re-emit.
+    pasteboard.setExternalImage(img1)
+    try await Task.sleep(for: .milliseconds(40))
+    #expect(emittedControls.withLock { $0.count } == 1)
+
+    // Oversized image returns nil on currentImage() and is not pushed.
+    let huge = ClipboardSync.ImagePayload(mime: "image/png", data: pngHeader + Data(repeating: 1, count: 64))
+    pasteboard.setExternalImage(huge)
+    #expect(sync.currentImage() == nil)
+    try await Task.sleep(for: .milliseconds(40))
+    #expect(emittedControls.withLock { $0.count } == 1)
+
+    // Incoming invalid magic or mismatched size is ignored.
+    sync.prepareIncomingImage(ClipboardImageInfo(id: "up1", mime: "image/png", size: UInt32(jpegHeader.count)), from: imageSession)
+    sync.receiveImageBlob(id: "up1", data: jpegHeader, from: imageSession)
+    queue.sync {}
+    #expect(pasteboard.writesCount() == 0)
+
+    // Valid incoming image writes to pasteboard and does not echo back.
+    sync.prepareIncomingImage(ClipboardImageInfo(id: "up2", mime: "image/jpeg", size: UInt32(jpegHeader.count)), from: imageSession)
+    sync.receiveImageBlob(id: "up2", data: jpegHeader, from: imageSession)
+    queue.sync {}
+    #expect(pasteboard.writesCount() == 1)
+    #expect(sync.currentImage()?.data == jpegHeader)
+    try await Task.sleep(for: .milliseconds(45))
+    #expect(emittedControls.withLock { $0.count } == 1)
+
+    // File URL pasteboard change triggers file subscriber callback only for fileSession.
+    let sampleURL = URL(fileURLWithPath: "/tmp/example.txt")
+    pasteboard.setExternalFiles([sampleURL])
+    _ = await iterator.next()
+    let files = pushedFiles.withLock { $0 }
+    #expect(files.count == 1)
+    #expect(files[0].0 == [sampleURL])
+    #expect(files[0].1 == [fileSession])
+
+    sync.unsubscribe(session: textSession)
+    sync.unsubscribe(session: imageSession)
+    sync.unsubscribe(session: fileSession)
+    queue.sync {}
+  }
 }

@@ -126,6 +126,18 @@ import Testing
     .subscribeClipboard,
     .fetchClipboard,
     .setClipboard(text: "hello"),
+    .setMaxFPS(fps: 2),
+    .setScale(scale: 0.75),
+    .subscribeClipboardImage,
+    .fetchClipboardImage,
+    .setClipboardImage(image: ClipboardImageInfo(id: "img1", mime: "image/png", size: 4)),
+    .fileTransferStart(file: FileTransferInfo(id: "xfer1", name: "a.txt", size: 4)),
+    .fileTransferFinish(id: "xfer1", sha256: nil),
+    .fileTransferCancel(id: "xfer1"),
+    .fetchHostFiles,
+    .requestHostFile(id: "host1"),
+    .subscribeHostFiles,
+    .fetchHostFeatures,
   ]
   for request in requests {
     #expect(try decoder.decode(ControlRequest.self, from: encoder.encode(request)) == request)
@@ -182,6 +194,15 @@ import Testing
     .windowSettled(id: 4242, width: 1180, height: 2556),
     .clipboard(text: "hello"),
     .clipboard(text: nil),
+    .clipboardImage(image: ClipboardImageInfo(id: "img1", mime: "image/png", size: 4)),
+    .clipboardImage(image: nil),
+    .fileTransferAck(id: "xfer1", accepted: true, reason: nil),
+    .fileTransferProgress(id: "xfer1", bytesTransferred: 2),
+    .fileTransferCompleted(id: "xfer1", savedPath: "/tmp/a.txt", sha256: nil),
+    .fileTransferFailed(id: "xfer1", reason: "cancelled"),
+    .hostFiles(files: [FileTransferInfo(id: "host1", name: "b.txt", size: 10)]),
+    .fileTransferStart(file: FileTransferInfo(id: "host1", name: "b.txt", size: 10)),
+    .hostFeatures(features: [.launcher, .dynamicStreamControl, .richClipboard, .fileTransfer, .windowSettled, .clipboard]),
   ]
   for response in responses {
     #expect(try decoder.decode(ControlResponse.self, from: encoder.encode(response)) == response)
@@ -270,6 +291,8 @@ import Testing
     .windowThumbnail(id: 4242, jpeg: Data([0xFF, 0xD8])),
     .preview(jpeg: Data()),
     .touchBarPreview(title: "新标签页", jpeg: Data([0xFF])),
+    .clipboardImage(id: "img_01", data: Data([0x89, 0x50, 0x4E, 0x47])),
+    .fileChunk(transferID: "xfer-1", chunkIndex: 0, data: Data([0x01, 0x02, 0x03])),
   ]
   for blob in blobs {
     #expect(try Blob(blob.encode()) == blob)
@@ -291,6 +314,18 @@ import Testing
   }
   #expect(throws: WireError.malformed(.blob)) {
     _ = try Blob(Data([2, 0, 2, 0x2B, 0x35]))
+  }
+  #expect(throws: WireError.malformed(.blob)) {
+    _ = try Blob(Data([5, 0, 0]))
+  }
+  #expect(throws: WireError.malformed(.blob)) {
+    _ = try Blob(Data([5, 0, 6]) + Data("../bad".utf8))
+  }
+  #expect(throws: WireError.malformed(.blob)) {
+    _ = try Blob(Data([6, 0, 7]) + Data("xfer:01".utf8))
+  }
+  #expect(throws: WireError.malformed(.blob)) {
+    _ = try Blob(Data([6, 0, 4]) + Data("xfer".utf8))
   }
 }
 
@@ -328,6 +363,18 @@ import Testing
   #expect(ControlRequest.subscribeClipboard.phases == [.session])
   #expect(ControlRequest.fetchClipboard.phases == [.session])
   #expect(ControlRequest.setClipboard(text: "hello").phases == [.session])
+  #expect(ControlRequest.setMaxFPS(fps: 1).phases == [.session])
+  #expect(ControlRequest.setScale(scale: 0.75).phases == [.session])
+  #expect(ControlRequest.subscribeClipboardImage.phases == [.session])
+  #expect(ControlRequest.fetchClipboardImage.phases == [.session])
+  #expect(ControlRequest.setClipboardImage(image: ClipboardImageInfo(id: "img1", mime: "image/png", size: 1)).phases == [.session])
+  #expect(ControlRequest.fileTransferStart(file: FileTransferInfo(id: "f1", name: "a", size: 1)).phases == [.session])
+  #expect(ControlRequest.fileTransferFinish(id: "f1", sha256: nil).phases == [.session])
+  #expect(ControlRequest.fileTransferCancel(id: "f1").phases == [.session])
+  #expect(ControlRequest.fetchHostFiles.phases == [.session])
+  #expect(ControlRequest.requestHostFile(id: "f1").phases == [.session])
+  #expect(ControlRequest.subscribeHostFiles.phases == [.session])
+  #expect(ControlRequest.fetchHostFeatures.phases == [.session])
 }
 
 @Test func videoPacketRoundTrip() throws {
