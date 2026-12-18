@@ -90,10 +90,14 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
   private var encoderFormat: (width: Int, height: Int, pixelFormat: OSType)?
   private let audioPipeline: AudioPipeline
   private let audioPathHint: @Sendable () -> AudioPathHint
-  /// The Mac's sound, tapped for as long as the stream runs, which also keeps the Mac's own output muted.
+  /// The Mac's sound, tapped for as long as the stream runs. Defaults to unmuted (`muteHostAudio = false`) so Mac and
+  /// client play simultaneously unless the client explicitly asks to mute local speakers.
   private var systemAudio: SystemAudioTap?
-  /// Whether the Mac's sound is encoded and sent; see `SessionOptions.audio`. Off, the sound is still tapped, so the
-  /// Mac stays muted, but nothing is encoded.
+  private var muteHostAudio: Bool = false
+  private var activeDeliveryMode: AudioDeliveryMode = .lowLatency
+  private var audioExtendedDiagnosticsEnabled: Bool = false
+  /// Whether the Mac's sound is encoded and sent; see `SessionOptions.audio`. Off, the sound is still tapped,
+  /// but nothing is encoded.
   private var sendsAudio: Bool
   /// The newest captured frame not yet encoded, held back while the network catches up.
   private var pending: CVPixelBuffer?
@@ -159,6 +163,7 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     audio: Bool,
     queue: DispatchQueue,
     send: @escaping @Sendable (RelayChannel, Data) -> Void,
+    sendReliableAudio: (@Sendable (Data) -> Void)? = nil,
     onQuality: @escaping (StreamQuality) -> Void,
     backlog: @escaping () -> Int,
     baseSizeOverride: DisplaySize? = nil,
@@ -180,9 +185,11 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     self.send = send
     self.onQuality = onQuality
     self.backlog = backlog
-    self.audioPipeline = AudioPipeline(enabled: audio) { data in
-      send(.audio, data)
-    }
+    self.audioPipeline = AudioPipeline(
+      enabled: audio,
+      send: { data in send(.audio, data) },
+      sendReliable: sendReliableAudio
+    )
     let start = Self.initialBitrate(for: maxBitrate)
     quality = StreamQuality(bitrate: start, fps: 30, fullChroma: false, scale: 1, hdr: highDynamicRange)
     super.init()
@@ -208,9 +215,18 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     guard !snapshot.stopped else { return }
 
     let shared = try await shareableDisplay(for: snapshot.displayID, desktopMode: snapshot.desktopMode)
-    // Made before the capture, so a tap that fails stops the start, and one that is freed with the start unmutes the Mac.
+    // Made before the capture, so a tap that fails stops the start, and one that is freed with the start restores state.
     let pipeline = self.audioPipeline
-    let tap = SystemAudioTap(queue: pipeline.queue) { buffer, capturedAtUs in
+    let (initialMute, initialMode) = await withCheckedContinuation { continuation in
+      queue.async { [self] in
+        continuation.resume(returning: (muteHostAudio, activeDeliveryMode))
+      }
+    }
+    let tap = SystemAudioTap(
+      queue: pipeline.queue,
+      muteHostAudio: initialMute,
+      deliveryMode: initialMode
+    ) { buffer, capturedAtUs in
       pipeline.ingest(buffer, capturedAtUs: capturedAtUs)
     }
     try tap.start()
@@ -383,19 +399,96 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     audioPipeline.setEnabled(on)
   }
 
-  /// Switches the active high-fidelity audio profile mid-session and returns the concrete applied stream configuration.
+  /// Switches the active high-fidelity audio profile / delivery mode / Mac mute policy mid-session and returns the
+  /// concrete applied stream configuration.
   @discardableResult
-  public func setAudioConfig(profile: AudioProfile, bitrate: Int?) -> AudioStreamConfig {
+  public func setAudioConfig(
+    profile: AudioProfile,
+    bitrate: Int?,
+    deliveryMode: AudioDeliveryMode? = nil,
+    muteHostAudio: Bool? = nil,
+    includeExtendedDiagnostics: Bool = false
+  ) -> AudioStreamConfig {
     let hint = audioPathHint()
-    let applied = audioPipeline.configure(profile: profile, bitrate: bitrate, pathHint: hint)
+    let currentBase = audioPipeline.currentConfig
+    let currentMode = audioPipeline.currentDeliveryMode
+    let targetMode: AudioDeliveryMode = profile == .legacyAACELD
+      ? .lowLatency
+      : (deliveryMode ?? activeDeliveryMode)
+    let targetMute = muteHostAudio ?? self.muteHostAudio
+    if includeExtendedDiagnostics {
+      audioExtendedDiagnosticsEnabled = true
+    }
+
+    let resolvedProfile: AudioProfile = switch profile {
+    case .auto:
+      hint == .lanDirect ? .pcmLossless : .opusHigh
+    default:
+      profile
+    }
+    let expectedBitrate: Int = switch resolvedProfile {
+    case .legacyAACELD:
+      AudioCodecEngine.legacyAACELDBitrate
+    case .pcmLossless, .auto:
+      AudioCodecEngine.sampleRate * AudioCodecEngine.channels * 16
+    case .opusHigh:
+      min(AudioCodecEngine.maxOpusBitrate, max(AudioCodecEngine.minOpusBitrate, bitrate ?? AudioCodecEngine.defaultOpusHighBitrate))
+    case .opusStandard:
+      min(AudioCodecEngine.maxOpusBitrate, max(AudioCodecEngine.minOpusBitrate, bitrate ?? AudioCodecEngine.defaultOpusStandardBitrate))
+    }
+
+    let isMuteOnlySwitch = currentBase.profile == resolvedProfile
+      && currentBase.bitrate == expectedBitrate
+      && currentMode == targetMode
+      && (currentBase.generation > 0 || resolvedProfile == .legacyAACELD)
+
+    systemAudio?.setMuteHostAudio(targetMute)
+    self.muteHostAudio = targetMute
+
+    let appliedBase: AudioStreamConfig
+    if isMuteOnlySwitch {
+      appliedBase = currentBase
+    } else {
+      systemAudio?.setDeliveryMode(targetMode)
+      appliedBase = audioPipeline.configure(
+        profile: profile,
+        bitrate: bitrate,
+        pathHint: hint,
+        deliveryMode: targetMode
+      )
+    }
+    self.activeDeliveryMode = appliedBase.profile == .legacyAACELD ? .lowLatency : targetMode
+
+    let enriched = enrichAudioConfig(appliedBase)
     log.notice(
-      "Audio config applied: profile=\(applied.profile.rawValue) codec=\(applied.codec.rawValue) frameMs=\(applied.frameDurationMs) bitrate=\(applied.bitrate) gen=\(applied.generation) hint=\(String(describing: hint), privacy: .public)"
+      "Audio config applied: profile=\(enriched.profile.rawValue) codec=\(enriched.codec.rawValue) mode=\(self.activeDeliveryMode.rawValue) muteMac=\(targetMute) frameMs=\(enriched.frameDurationMs) bitrate=\(enriched.bitrate) gen=\(enriched.generation) muteOnly=\(isMuteOnlySwitch) hint=\(String(describing: hint), privacy: .public)"
     )
-    return applied
+    return enriched
   }
 
   public var currentAudioConfig: AudioStreamConfig {
-    audioPipeline.currentConfig
+    enrichAudioConfig(audioPipeline.currentConfig)
+  }
+
+  private func enrichAudioConfig(_ base: AudioStreamConfig) -> AudioStreamConfig {
+    guard audioExtendedDiagnosticsEnabled else { return base }
+    let effectiveMode: AudioDeliveryMode = base.profile == .legacyAACELD ? .lowLatency : activeDeliveryMode
+    let diag = systemAudio?.currentDiagnostics(deliveryMode: effectiveMode) ?? AudioCaptureDiagnostics(
+      sourceSampleRate: 48_000,
+      capturePath: SystemAudioTapTopology.capturePathLabel(
+        isTapOnly: true,
+        sourceSampleRate: 48_000,
+        deliveryMode: effectiveMode
+      ),
+      bufferFrames: Int(SystemAudioTapTopology.targetBufferFrames(for: effectiveMode)),
+      muteHostAudio: muteHostAudio
+    )
+    var enriched = base
+    enriched.deliveryMode = effectiveMode
+    enriched.muteHostAudio = muteHostAudio
+    enriched.captureSourceRate = diag.sourceSampleRate
+    enriched.capturePath = diag.capturePath
+    return enriched
   }
 
   /// Moves the bitrate with the phone's latest report, every quarter second.

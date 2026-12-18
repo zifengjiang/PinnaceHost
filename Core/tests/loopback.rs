@@ -404,3 +404,67 @@ async fn try_send_audio_crosses_both_carriers_at_pcm_mtu_size() {
     let oversized = Frame::new(Channel::Audio, vec![0x5A; 1196]).unwrap();
     assert!(matches!(accepted_quic.try_send_audio(oversized), Err(Error::DatagramTooLarge(_))));
 }
+
+#[tokio::test]
+async fn try_send_audio_reliable_crosses_both_carriers_above_datagram_mtu() {
+    let make_audio = |seq: u8| {
+        let mut payload = vec![seq; 3864];
+        payload[0] = 0x50;
+        payload[1] = 0x41;
+        payload[2] = seq;
+        Frame::new(Channel::Audio, payload).unwrap()
+    };
+
+    // Stream carrier: 50 ordered 20 ms (3864 B) frames.
+    let (accepted_stream, mut connected_stream) = stream_pair(256 * 1024).await;
+    for seq in 0u8..50 {
+        accepted_stream.try_send_audio_reliable(make_audio(seq)).unwrap();
+    }
+    for seq in 0u8..50 {
+        assert_eq!(after_bottle(&mut connected_stream).await, make_audio(seq));
+    }
+
+    // QUIC carrier: 50 ordered 20 ms (3864 B) reliable frames interleaved with 1 MiB video, plus mode switching
+    // back to datagram and back to reliable on the same connection.
+    let (_listener, accepted_quic, mut connected_quic) = quic_pair().await;
+    let big_video = picture(true, 0, 1 << 20);
+    accepted_quic.send(big_video.clone()).await.unwrap();
+    for seq in 0u8..50 {
+        accepted_quic.try_send_audio_reliable(make_audio(seq)).unwrap();
+    }
+    let mut got_video = false;
+    let mut got_audio: Vec<u8> = Vec::new();
+    while got_audio.len() < 50 || !got_video {
+        let frame = after_bottle(&mut connected_quic).await;
+        match frame.channel {
+            Channel::Video => {
+                assert_eq!(frame, big_video);
+                got_video = true;
+            }
+            Channel::Audio => {
+                assert_eq!(frame.payload.len(), 3864);
+                got_audio.push(frame.payload[2]);
+            }
+            other => panic!("unexpected channel {other:?}"),
+        }
+    }
+    assert_eq!(got_audio, (0u8..50).collect::<Vec<_>>());
+
+    // Switch to datagram then back to reliable on the same QUIC connection.
+    let dgram = Frame::new(Channel::Audio, vec![0x77; 984]).unwrap();
+    accepted_quic.try_send_audio(dgram.clone()).unwrap();
+    assert_eq!(after_bottle(&mut connected_quic).await, dgram);
+
+    accepted_quic.try_send_audio_reliable(make_audio(99)).unwrap();
+    assert_eq!(after_bottle(&mut connected_quic).await, make_audio(99));
+}
+
+#[tokio::test]
+async fn client_cannot_open_reliable_audio_uni_stream() {
+    let (_listener, mut accepted, connected) = quic_pair().await;
+    let bogus = Frame::new(Channel::Audio, vec![0x5A; 3864]).unwrap();
+    connected.try_send_audio_reliable(bogus).unwrap();
+    let refused = accepted.recv().await.unwrap_err();
+    assert!(refused.is_protocol_error(), "{refused}");
+    assert!(matches!(refused, Error::Wire(wire::Error::UnexpectedChannel(Channel::Audio))), "{refused}");
+}

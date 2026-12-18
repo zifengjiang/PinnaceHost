@@ -468,4 +468,72 @@ private let studio: [UInt8] = [0x66, 0x53, 0x74, 0x75, 0x64, 0x69, 0x6F]
       try ControlResponse.decode(Data([0xA1, 0x18, reservedKey, 0xA0]))
     }
   }
+
+  // Quality-priority & muteHostAudio trailing optional fields (keys 2..3 on request, 8..11 on config).
+  let reqV2 = ControlRequest.setAudioConfig(
+    profile: .auto,
+    bitrate: nil,
+    deliveryMode: .qualityPriority,
+    muteHostAudio: false
+  )
+  let reqV2Bytes = Data([0xA1, 0x18, 0x34, 0xA3, 0x00, 0x04, 0x02, 0x01, 0x03, 0xF4])
+  #expect(try CBOREncoder().encode(reqV2) == reqV2Bytes)
+  #expect(try ControlRequest.decode(reqV2Bytes) == reqV2)
+  #expect(try ControlRequest.decode(reqAutoBytes) == .setAudioConfig(
+    profile: .auto, bitrate: nil, deliveryMode: nil, muteHostAudio: nil
+  ))
+
+  // Reject CBOR null (0xF6) on optional trailing fields.
+  #expect(throws: WireError.malformed(.control)) {
+    try ControlRequest.decode(Data([0xA1, 0x18, 0x34, 0xA2, 0x00, 0x04, 0x02, 0xF6]))
+  }
+  #expect(throws: WireError.malformed(.control)) {
+    try ControlRequest.decode(Data([0xA1, 0x18, 0x34, 0xA2, 0x00, 0x04, 0x03, 0xF6]))
+  }
+
+  let appliedV2 = ControlResponse.audioConfigApplied(config: AudioStreamConfig(
+    profile: .pcmLossless,
+    codec: .pcmInt16LE,
+    sampleRate: 48_000,
+    channels: 2,
+    frameDurationMs: 20,
+    bitrate: 1_536_000,
+    primingFrames: 0,
+    generation: 3,
+    deliveryMode: .qualityPriority,
+    muteHostAudio: false,
+    captureSourceRate: 48_000,
+    capturePath: "tap-only-48k-reliable"
+  ))
+  let appliedV2Bytes = try CBOREncoder().encode(appliedV2)
+  #expect(try ControlResponse.decode(appliedV2Bytes) == appliedV2)
+
+  // Verify an older 8-field bbc8508 client strictly decodes AudioStreamConfig when optional trailing fields are nil,
+  // and rejects unknown trailing fields when populated.
+  struct Legacy8FieldAudioConfig: Codable, Equatable {
+    var profile: AudioProfile
+    var codec: AudioWireCodec
+    var sampleRate: Int
+    var channels: Int
+    var frameDurationMs: Int
+    var bitrate: Int
+    var primingFrames: Int
+    var generation: UInt8
+    enum CodingKeys: Int, CodingKey {
+      case profile, codec, sampleRate, channels, frameDurationMs, bitrate, primingFrames, generation
+    }
+  }
+  enum Legacy8FieldResponse: Codable, Equatable {
+    case audioConfigApplied(config: Legacy8FieldAudioConfig)
+    enum CodingKeys: Int, CodingKey { case audioConfigApplied = 52 }
+    enum AudioConfigAppliedCodingKeys: Int, CodingKey { case config }
+  }
+  let decodedLegacy = try CBORDecoder().decode(Legacy8FieldResponse.self, from: appliedBytes)
+  #expect(decodedLegacy == .audioConfigApplied(config: Legacy8FieldAudioConfig(
+    profile: .pcmLossless, codec: .pcmInt16LE, sampleRate: 48_000, channels: 2,
+    frameDurationMs: 5, bitrate: 1_536_000, primingFrames: 0, generation: 1
+  )))
+  #expect(throws: (any Error).self) {
+    _ = try CBORDecoder().decode(Legacy8FieldResponse.self, from: appliedV2Bytes)
+  }
 }

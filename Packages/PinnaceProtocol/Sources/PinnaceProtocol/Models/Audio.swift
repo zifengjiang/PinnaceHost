@@ -21,6 +21,14 @@ public enum AudioWireCodec: Int, Codable, Hashable, Sendable {
   case opus = 2
 }
 
+/// Audio delivery / buffering mode negotiated on `setAudioConfig` (`HostFeature.highFidelityAudio`).
+public enum AudioDeliveryMode: Int, Codable, Hashable, Sendable {
+  /// Ultra-low latency (~25 ms client buffer, QUIC datagrams).
+  case lowLatency = 0
+  /// Zero-loss quality-priority mode (dedicated reliable ordered QUIC audio stream, 20 ms PCM16 frames, 150–220 ms client buffer).
+  case qualityPriority = 1
+}
+
 /// Concrete audio stream parameters active on the host after applying `ControlRequest.setAudioConfig`.
 public struct AudioStreamConfig: Codable, Hashable, Sendable {
   /// Resolved active profile (`.auto` resolves to `.pcmLossless` or `.opusHigh`).
@@ -31,14 +39,22 @@ public struct AudioStreamConfig: Codable, Hashable, Sendable {
   public var sampleRate: Int
   /// Canonical channel count (always `2`, stereo).
   public var channels: Int
-  /// Nominal packet duration in milliseconds (`5` for `pcmInt16LE`, `10` for `opus` and `aacELD`).
+  /// Nominal packet duration in milliseconds (`5` or `20` for `pcmInt16LE`, `10` for `opus` and `aacELD`).
   public var frameDurationMs: Int
   /// Target / effective payload bitrate in bits per second (`1_536_000` for `pcmInt16LE`).
   public var bitrate: Int
   /// Encoder priming / lookahead samples at `sampleRate` (`0` for `pcmInt16LE`, `~312` for `opus`, `~240` for `aacELD`).
   public var primingFrames: Int
-  /// Monotonic stream generation incremented on each `setAudioConfig` transition to disambiguate in-flight datagrams.
+  /// Monotonic stream generation incremented on each `setAudioConfig` transition to disambiguate in-flight packets.
   public var generation: UInt8
+  /// Optional active delivery mode (`lowLatency` or `qualityPriority`); omitted (`nil`) for older clients.
+  public var deliveryMode: AudioDeliveryMode?
+  /// Optional active host speaker mute policy (`false` keeps Mac speakers audible alongside the client); omitted (`nil`) for older clients.
+  public var muteHostAudio: Bool?
+  /// Optional actual Core Audio tap source sample rate in Hz (e.g. `48_000` or `44_100`); omitted (`nil`) for older clients.
+  public var captureSourceRate: Int?
+  /// Optional diagnostic label describing the active host capture/transport path; omitted (`nil`) for older clients.
+  public var capturePath: String?
 
   public init(
     profile: AudioProfile,
@@ -48,7 +64,11 @@ public struct AudioStreamConfig: Codable, Hashable, Sendable {
     frameDurationMs: Int,
     bitrate: Int,
     primingFrames: Int,
-    generation: UInt8
+    generation: UInt8,
+    deliveryMode: AudioDeliveryMode? = nil,
+    muteHostAudio: Bool? = nil,
+    captureSourceRate: Int? = nil,
+    capturePath: String? = nil
   ) {
     self.profile = profile
     self.codec = codec
@@ -58,9 +78,14 @@ public struct AudioStreamConfig: Codable, Hashable, Sendable {
     self.bitrate = bitrate
     self.primingFrames = primingFrames
     self.generation = generation
+    self.deliveryMode = deliveryMode
+    self.muteHostAudio = muteHostAudio
+    self.captureSourceRate = captureSourceRate
+    self.capturePath = capturePath
   }
 
   enum CodingKeys: Int, CodingKey {
     case profile, codec, sampleRate, channels, frameDurationMs, bitrate, primingFrames, generation
+    case deliveryMode, muteHostAudio, captureSourceRate, capturePath
   }
 }

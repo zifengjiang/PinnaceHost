@@ -648,4 +648,288 @@ nonisolated struct AudioPipelineTests {
     )
     #expect(Self.rmsLevel(decodedELD, startFrame: 480, frameCount: min(1440, decodedELD.count / 2 - 480)) > 0.1)
   }
+
+  @Test("Tap-only aggregate topology avoids 44.1k speaker drag and mislabeled sample rate")
+  func tapOnlyTopologyAndSampleRateTruthGuard() {
+    let tapUUID = "11111111-2222-3333-4444-555555555555"
+    let tapOnly = SystemAudioTapTopology.makeTapOnlyAggregateDescription(tapUUID: tapUUID, uid: "agg-uid")
+    #expect(tapOnly["subdevices"] == nil) // kAudioAggregateDeviceSubDeviceListKey
+    #expect(tapOnly["master"] == nil) // kAudioAggregateDeviceMainSubDeviceKey
+    #expect(tapOnly["private"] as? Bool == true)
+    #expect(tapOnly["tapautostart"] as? Bool == true)
+    let tapList = tapOnly["taps"] as? [[String: Any]]
+    #expect(tapList?.count == 1)
+    #expect(tapList?.first?["drift"] as? Bool == false)
+    #expect(tapList?.first?["uid"] as? String == tapUUID)
+
+    let fallback = SystemAudioTapTopology.makeFallbackAggregateDescription(
+      tapUUID: tapUUID,
+      outputUID: "BuiltInSpeakerDevice",
+      uid: "agg-fallback"
+    )
+    #expect(fallback["master"] as? String == "BuiltInSpeakerDevice")
+    let fallbackTaps = fallback["taps"] as? [[String: Any]]
+    #expect(fallbackTaps?.first?["drift"] as? Bool == false)
+
+    // Guard against Core Audio reporting 48k tap format on a 44.1k aggregate clock.
+    #expect(SystemAudioTapTopology.effectiveSampleRate(tapRate: 48_000, aggregateNominalRate: 44_100) == 44_100)
+    #expect(SystemAudioTapTopology.effectiveSampleRate(tapRate: 48_000, aggregateNominalRate: 48_000) == 48_000)
+    #expect(SystemAudioTapTopology.effectiveSampleRate(tapRate: 48_000, aggregateNominalRate: nil) == 48_000)
+
+    #expect(SystemAudioTapTopology.targetBufferFrames(for: .lowLatency) == 256)
+    #expect(SystemAudioTapTopology.targetBufferFrames(for: .qualityPriority) == 512)
+    #expect(
+      SystemAudioTapTopology.capturePathLabel(isTapOnly: true, sourceSampleRate: 48_000, deliveryMode: .qualityPriority)
+        == "tap-only-48k-reliable"
+    )
+    #expect(
+      SystemAudioTapTopology.capturePathLabel(isTapOnly: true, sourceSampleRate: 48_000, deliveryMode: .lowLatency)
+        == "tap-only-48k"
+    )
+  }
+
+  @Test("Quality-priority mode emits 20ms 3864B PCM16 packets on reliable lane with >85 dB SNR")
+  func qualityPriorityRoutes20msPCM16ToReliableLaneWithUnitySNR() throws {
+    let datagramPackets = Mutex<[Data]>([])
+    let reliablePackets = Mutex<[Data]>([])
+    let pipeline = AudioPipeline(
+      enabled: true,
+      initialProfile: .legacyAACELD,
+      send: { data in datagramPackets.withLock { $0.append(data) } },
+      sendReliable: { data in reliablePackets.withLock { $0.append(data) } }
+    )
+    defer { pipeline.stop() }
+
+    let cfg = pipeline.configure(
+      profile: .pcmLossless,
+      bitrate: nil,
+      pathHint: .lanDirect,
+      deliveryMode: .qualityPriority
+    )
+    #expect(cfg.profile == .pcmLossless)
+    #expect(cfg.codec == .pcmInt16LE)
+    #expect(cfg.frameDurationMs == 20)
+    #expect(cfg.bitrate == 1_536_000)
+    #expect(cfg.primingFrames == 0)
+
+    var expected: [Float] = []
+    expected.reserveCapacity(48_000 * 2)
+    for chunkIdx in 0..<30 {
+      let base = chunkIdx * 960
+      let buf = Self.makePCMBuffer(sampleRate: 48_000, channels: 2, interleaved: true, frames: 960) { frame, ch in
+        let t = Double(base + frame) / 48_000.0
+        return ch == 0
+          ? Float(0.30 * sin(2 * .pi * 440 * t) + 0.25 * sin(2 * .pi * 15_000 * t))
+          : Float(0.30 * sin(2 * .pi * 1000 * t))
+      }
+      pipeline.ingest(buf)
+      if chunkIdx >= 1 {
+        Thread.sleep(forTimeInterval: 0.020)
+      }
+      for frame in 0..<960 {
+        let t = Double(base + frame) / 48_000.0
+        expected.append(Float(0.30 * sin(2 * .pi * 440 * t) + 0.25 * sin(2 * .pi * 15_000 * t)))
+        expected.append(Float(0.30 * sin(2 * .pi * 1000 * t)))
+      }
+    }
+
+    let deadline = ContinuousClock.now + .milliseconds(1500)
+    while ContinuousClock.now < deadline {
+      if reliablePackets.withLock({ $0.count }) >= 25 { break }
+      Thread.sleep(forTimeInterval: 0.01)
+    }
+
+    // Feed digital silence and verify the silence marker also rides the reliable lane.
+    let silentBuf = Self.makePCMBuffer(sampleRate: 48_000, channels: 2, interleaved: true, frames: 960) { _, _ in 0 }
+    for _ in 0..<10 { pipeline.ingest(silentBuf) }
+    pipeline.flushQueueForTesting()
+    let silDeadline = ContinuousClock.now + .milliseconds(1500)
+    while ContinuousClock.now < silDeadline {
+      let hasSilence = reliablePackets.withLock { $0.contains { (try? AudioPacket($0))?.flags.contains(.silence) == true } }
+      if hasSilence { break }
+      Thread.sleep(forTimeInterval: 0.01)
+    }
+    pipeline.stop()
+
+    #expect(datagramPackets.withLock { $0.isEmpty })
+    let rawReliable = reliablePackets.withLock { $0 }
+    let audioPkts = rawReliable.compactMap { try? AudioPacket($0) }.filter { !$0.flags.contains(.silence) }
+    let silencePkts = rawReliable.compactMap { try? AudioPacket($0) }.filter { $0.flags.contains(.silence) }
+    #expect(audioPkts.count >= 25)
+    #expect(silencePkts.count == 1)
+
+    var decoded: [Float] = []
+    for (idx, pkt) in audioPkts.enumerated() {
+      let encodedSize = pkt.encode().count
+      #expect(encodedSize == 24 + 960 * 4)
+      #expect(encodedSize > AudioPacket.maxDatagramPayloadBytes)
+      #expect(encodedSize <= AudioPacket.maxReliablePayloadBytes)
+      #expect(pkt.codec == .pcmInt16LE)
+      #expect(pkt.sampleFrames == 960)
+      #expect(pkt.sequence == UInt32(idx))
+      #expect(pkt.flags.contains(.discontinuity) == (idx == 0))
+      for sIdx in stride(from: 0, to: pkt.payload.count, by: 2) {
+        let rawU16 = UInt16(pkt.payload[pkt.payload.startIndex + sIdx])
+          | (UInt16(pkt.payload[pkt.payload.startIndex + sIdx + 1]) << 8)
+        decoded.append(Float(Int16(bitPattern: rawU16)) / 32_767.0)
+      }
+    }
+
+    let checkFrames = min(decoded.count, expected.count) / 2
+    #expect(checkFrames >= 20_000)
+    var sigPow = 0.0
+    var errPow = 0.0
+    for i in 0..<(checkFrames * 2) {
+      let s = Double(expected[i])
+      let d = Double(decoded[i]) - s
+      sigPow += s * s
+      errPow += d * d
+    }
+    let snrDb = 10.0 * log10(sigPow / max(errPow, 1e-18))
+    #expect(snrDb > 85.0)
+  }
+
+  @Test("Mid-session hot-switching cleanly routes packets between lowLatency datagram and qualityPriority reliable lanes")
+  func hotSwitchBetweenLowLatencyAndQualityPriority() throws {
+    let datagrams = Mutex<[Data]>([])
+    let reliables = Mutex<[Data]>([])
+    let pipeline = AudioPipeline(
+      enabled: true,
+      initialProfile: .legacyAACELD,
+      send: { data in datagrams.withLock { $0.append(data) } },
+      sendReliable: { data in reliables.withLock { $0.append(data) } }
+    )
+    defer { pipeline.stop() }
+
+    let buf = Self.makePCMBuffer(sampleRate: 48_000, channels: 2, interleaved: true, frames: 960) { frame, _ in
+      Float(0.25 * sin(2 * .pi * 500 * Double(frame) / 48_000.0))
+    }
+
+    func feedAndWait(_ box: borrowing Mutex<[Data]>, baseline: Int, minNew: Int) {
+      for _ in 0..<3 { pipeline.ingest(buf) }
+      let deadline = ContinuousClock.now + .milliseconds(1000)
+      while ContinuousClock.now < deadline {
+        if box.withLock({ $0.count }) >= baseline + minNew { break }
+        Thread.sleep(forTimeInterval: 0.01)
+      }
+    }
+
+    // 1. lowLatency PCM (5 ms, 984 B, datagram)
+    let c1 = pipeline.configure(profile: .pcmLossless, bitrate: nil, pathHint: .lanDirect, deliveryMode: .lowLatency)
+    #expect(c1.frameDurationMs == 5)
+    #expect(c1.generation == 1)
+    feedAndWait(datagrams, baseline: 0, minNew: 2)
+    let dCount1 = datagrams.withLock { $0.count }
+    #expect(dCount1 >= 2)
+    #expect(reliables.withLock { $0.isEmpty })
+    let pkt1 = try AudioPacket(datagrams.withLock { $0[0] })
+    #expect(pkt1.sampleFrames == 240)
+    #expect(pkt1.generation == 1)
+    #expect(pkt1.flags.contains(.discontinuity))
+
+    // 2. qualityPriority PCM (20 ms, 3864 B, reliable)
+    let c2 = pipeline.configure(profile: .pcmLossless, bitrate: nil, pathHint: .lanDirect, deliveryMode: .qualityPriority)
+    #expect(c2.frameDurationMs == 20)
+    #expect(c2.generation == 2)
+    let dSnapAfter1 = datagrams.withLock { $0.count }
+    feedAndWait(reliables, baseline: 0, minNew: 2)
+    let rCount2 = reliables.withLock { $0.count }
+    #expect(rCount2 >= 2)
+    #expect(datagrams.withLock { $0.count } == dSnapAfter1)
+    let pkt2 = try AudioPacket(reliables.withLock { $0[0] })
+    #expect(pkt2.sampleFrames == 960)
+    #expect(pkt2.generation == 2)
+    #expect(pkt2.sequence == 0)
+    #expect(pkt2.flags.contains(.discontinuity))
+
+    // 3. qualityPriority OpusHigh (keeps 10 ms 480f for client AudioStreamDecoder compatibility, routes reliable)
+    let c3 = pipeline.configure(profile: .opusHigh, bitrate: nil, pathHint: .wanOrRelayed, deliveryMode: .qualityPriority)
+    #expect(c3.codec == .opus)
+    #expect(c3.frameDurationMs == 10)
+    #expect(c3.generation == 3)
+    feedAndWait(reliables, baseline: rCount2, minNew: 2)
+    let rCount3 = reliables.withLock { $0.count }
+    #expect(rCount3 >= rCount2 + 2)
+    let pkt3 = try AudioPacket(reliables.withLock { $0[rCount2] })
+    #expect(pkt3.codec == .opus)
+    #expect(pkt3.sampleFrames == 480)
+    #expect(pkt3.generation == 3)
+    #expect(pkt3.sequence == 0)
+
+    // 4. Switch back to lowLatency PCM (5 ms, datagram)
+    let c4 = pipeline.configure(profile: .pcmLossless, bitrate: nil, pathHint: .lanDirect, deliveryMode: .lowLatency)
+    #expect(c4.frameDurationMs == 5)
+    #expect(c4.generation == 4)
+    let rSnapAfter3 = reliables.withLock { $0.count }
+    feedAndWait(datagrams, baseline: dSnapAfter1, minNew: 2)
+    #expect(datagrams.withLock { $0.count } >= dSnapAfter1 + 2)
+    #expect(reliables.withLock { $0.count } == rSnapAfter3)
+    let pkt4 = try AudioPacket(datagrams.withLock { $0[dSnapAfter1] })
+    #expect(pkt4.generation == 4)
+    #expect(pkt4.sequence == 0)
+    #expect(pkt4.flags.contains(.discontinuity))
+  }
+
+  @Test("Mute-only toggle preserves generation without glitch, and legacy 2-field callers stay compatible")
+  func muteToggleIsGlitchFreeAndPreservesLegacyAndV2Compat() {
+    let queue = DispatchQueue(label: "test.audio.compatAndMute")
+    let streamer = ScreenStreamer(
+      displayID: 0,
+      menuBarHeight: 0,
+      geometry: DisplaySize(width: 1180, height: 2556),
+      maxBitrate: 20_000_000,
+      maxFrameRate: 60,
+      fitsContent: true,
+      fullChromaAllowed: true,
+      highDynamicRange: false,
+      audio: true,
+      queue: queue,
+      send: { _, _ in },
+      sendReliableAudio: { _ in },
+      onQuality: { _ in },
+      backlog: { 0 },
+      baseSizeOverride: DisplaySize(width: 1180, height: 2556),
+      audioPathHint: { .lanDirect }
+    )
+    defer { streamer.stop() }
+
+    // Legacy 2-field call omits trailing v2 fields so bbc8508 clients decode strictly without error.
+    let legacyCfg = streamer.setAudioConfig(profile: .auto, bitrate: nil)
+    #expect(legacyCfg.codec == .pcmInt16LE)
+    #expect(legacyCfg.frameDurationMs == 5)
+    #expect(legacyCfg.deliveryMode == nil)
+    #expect(legacyCfg.muteHostAudio == nil)
+    #expect(legacyCfg.captureSourceRate == nil)
+    #expect(legacyCfg.capturePath == nil)
+    #expect(streamer.currentAudioConfig == legacyCfg)
+
+    // v2 qualityPriority + unmuted Mac loopback populates trailing diagnostics.
+    let v2Cfg = streamer.setAudioConfig(
+      profile: .auto,
+      bitrate: nil,
+      deliveryMode: .qualityPriority,
+      muteHostAudio: false,
+      includeExtendedDiagnostics: true
+    )
+    #expect(v2Cfg.codec == .pcmInt16LE)
+    #expect(v2Cfg.frameDurationMs == 20)
+    #expect(v2Cfg.deliveryMode == .qualityPriority)
+    #expect(v2Cfg.muteHostAudio == false)
+    #expect(v2Cfg.captureSourceRate == 48_000)
+    #expect(v2Cfg.capturePath == "tap-only-48k-reliable")
+    #expect(streamer.currentAudioConfig == v2Cfg)
+
+    // Toggling muteHostAudio alone must NOT bump generation or reset the encoder.
+    let mutedCfg = streamer.setAudioConfig(
+      profile: .auto,
+      bitrate: nil,
+      deliveryMode: .qualityPriority,
+      muteHostAudio: true,
+      includeExtendedDiagnostics: true
+    )
+    #expect(mutedCfg.generation == v2Cfg.generation)
+    #expect(mutedCfg.muteHostAudio == true)
+    #expect(mutedCfg.deliveryMode == .qualityPriority)
+    #expect(streamer.currentAudioConfig == mutedCfg)
+  }
 }

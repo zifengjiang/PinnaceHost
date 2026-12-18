@@ -124,9 +124,15 @@ public enum ControlRequest: Codable, Hashable, Sendable {
   case subscribeCursorShape
   /// Switches the session between single-app virtual-stage mode and full macOS desktop mode, optionally specifying target pixel size.
   case setDesktopMode(mode: DesktopMode, display: DisplaySize?)
-  /// Selects the high-fidelity audio profile (`pcmLossless`, `opusHigh`, `opusStandard`, `auto`, or `legacyAACELD`)
-  /// and optional target bitrate override (`bps`) for Opus modes.
-  case setAudioConfig(profile: AudioProfile, bitrate: Int?)
+  /// Selects the high-fidelity audio profile (`pcmLossless`, `opusHigh`, `opusStandard`, `auto`, or `legacyAACELD`),
+  /// optional target bitrate override (`bps`) for Opus modes, optional delivery mode (`lowLatency` or
+  /// `qualityPriority`), and optional Mac speaker mute policy (`muteHostAudio`).
+  case setAudioConfig(
+    profile: AudioProfile,
+    bitrate: Int?,
+    deliveryMode: AudioDeliveryMode? = nil,
+    muteHostAudio: Bool? = nil
+  )
 
   /// A message's key is its case's position, and a field's its position in the case, so new ones go at the end.
   private enum CodingKeys: Int, CodingKey {
@@ -176,7 +182,7 @@ public enum ControlRequest: Codable, Hashable, Sendable {
   private enum AuthPromptRespondCodingKeys: Int, CodingKey { case id, approved, password }
   private enum RestartManagedServiceCodingKeys: Int, CodingKey { case service }
   private enum SetDesktopModeCodingKeys: Int, CodingKey { case mode, display }
-  private enum SetAudioConfigCodingKeys: Int, CodingKey { case profile, bitrate }
+  private enum SetAudioConfigCodingKeys: Int, CodingKey { case profile, bitrate, deliveryMode, muteHostAudio }
 
   /// The phases this request may be sent in. A request outside them is a protocol violation.
   public var phases: Set<RelayPhase> {

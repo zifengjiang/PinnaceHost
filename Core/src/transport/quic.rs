@@ -28,8 +28,10 @@ use crate::wire::{
 };
 
 const PROTOCOL_ERROR: u32 = 1;
+const AUDIO_PRIORITY: i32 = 2;
 const CONTROL_PRIORITY: i32 = 1;
 const VIDEO_PRIORITY: i32 = 0;
+const RELIABLE_AUDIO_QUEUE: usize = 128;
 const NO_BUTTONS: u16 = u16::MAX;
 
 /// Connects to a host over QUIC only.
@@ -151,11 +153,13 @@ fn start(
     let address = connection.remote_address();
     let link = Link::new(peer);
     let (pong, pongs) = watch::channel(None);
+    let (audio_reliable_tx, audio_reliable_rx) = mpsc::channel(RELIABLE_AUDIO_QUEUE);
     let route = Route {
         connection: connection.clone(),
         link: link.clone(),
         control: Mutex::new(control),
         pong,
+        audio_reliable: audio_reliable_tx,
         sequence: AtomicU32::new(0),
         buttons: AtomicU16::new(NO_BUTTONS),
         keyframes: watch::Sender::new(0),
@@ -165,8 +169,9 @@ fn start(
     let handles = vec![
         tokio::spawn(read_control(recv, sender.clone(), frames.clone(), connection.clone())),
         tokio::spawn(write_pongs(sender.clone(), pongs)),
+        tokio::spawn(write_reliable_audio(connection.clone(), audio_reliable_rx)),
         tokio::spawn(read_datagrams(connection.clone(), frames.clone(), link.clone())),
-        tokio::spawn(read_videos(connection.clone(), frames, link)),
+        tokio::spawn(read_uni_streams(connection.clone(), frames, link)),
     ];
     let tasks = Tasks { handles, quic: Some((connection, endpoint)) };
     super::connection(Carrier::Quic, post_quantum, key, address, sender, frames_receiver, tasks)
@@ -178,6 +183,8 @@ pub(super) struct Route {
     control: Mutex<SendStream>,
     /// The one pong waiting for the control stream.
     pong: watch::Sender<Option<Frame>>,
+    /// Ordered queue feeding the persistent high-priority unidirectional reliable audio stream.
+    audio_reliable: mpsc::Sender<Frame>,
     /// Counts the datagrams sent. An end sends them on one channel only: a host audio, a client input.
     sequence: AtomicU32,
     /// The buttons of the last pointer event sent, `NO_BUTTONS` before the first.
@@ -200,6 +207,13 @@ impl Route {
 
     pub(super) fn try_send_audio(&self, frame: Frame) -> Result<(), Error> {
         self.send_datagram(frame)
+    }
+
+    pub(super) fn try_send_audio_reliable(&self, frame: Frame) -> Result<(), Error> {
+        self.audio_reliable.try_send(frame).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => Error::QuicConfig("reliable audio queue full".into()),
+            mpsc::error::TrySendError::Closed(_) => Error::Closed,
+        })
     }
 
     pub(super) fn pong(&self, pong: Frame) {
@@ -301,6 +315,27 @@ async fn write_pongs(sender: Sender, mut pongs: watch::Receiver<Option<Frame>>) 
     }
 }
 
+/// Lazily opens one persistent high-priority unidirectional stream on the first `qualityPriority` audio packet and
+/// streams subsequent reliable audio frames sequentially without head-of-line blocking behind video.
+async fn write_reliable_audio(connection: quinn::Connection, mut rx: mpsc::Receiver<Frame>) {
+    let mut stream: Option<SendStream> = None;
+    while let Some(frame) = rx.recv().await {
+        if stream.is_none() {
+            let Ok(opened) = connection.open_uni().await else {
+                return;
+            };
+            let _ = opened.set_priority(AUDIO_PRIORITY);
+            stream = Some(opened);
+        }
+        if let Some(active) = stream.as_mut() {
+            let (header, payload) = frame.wire();
+            if active.write_all_chunks(&mut [Bytes::copy_from_slice(&header), payload]).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
 /// Reports `error` and, for a protocol error, closes the connection: the reader closes (section 4).
 async fn fail(connection: &quinn::Connection, frames: &mpsc::Sender<Received>, error: Error) {
     if error.is_protocol_error() {
@@ -309,9 +344,16 @@ async fn fail(connection: &quinn::Connection, frames: &mpsc::Sender<Received>, e
     let _ = frames.send(Err(error)).await;
 }
 
-/// Reads the peer's video streams, each as it comes, and passes the packets on in `sequence` order.
-async fn read_videos(connection: quinn::Connection, frames: mpsc::Sender<Received>, link: Arc<Link>) {
+enum UniOutcome {
+    Video(Option<Result<(Frame, Duration), wire::Error>>),
+    AudioStream { stream: RecvStream, decoder: FrameDecoder },
+}
+
+/// Accepts unidirectional streams from the peer: one-shot video packet streams (reordered by `sequence`) and the
+/// persistent ordered reliable audio stream (host -> client in `qualityPriority` mode).
+async fn read_uni_streams(connection: quinn::Connection, frames: mpsc::Sender<Received>, link: Arc<Link>) {
     let mut readers = JoinSet::new();
+    let mut audio_readers = JoinSet::new();
     let mut order = VideoOrder::default();
     loop {
         let read = tokio::select! {
@@ -319,16 +361,34 @@ async fn read_videos(connection: quinn::Connection, frames: mpsc::Sender<Receive
                 let Ok(stream) = stream else {
                     return;
                 };
-                readers.spawn(read_video(stream, link.clone()));
+                readers.spawn(read_uni_first(stream, link.clone()));
                 continue;
             }
             Some(read) = readers.join_next() => read,
+            Some(_) = audio_readers.join_next(), if !audio_readers.is_empty() => continue,
         };
-        let ready = match read {
-            Ok(Some(Ok((frame, took)))) => order.take(frame, took),
-            Ok(Some(Err(error))) => Err(error),
+        let outcome = match read {
+            Ok(outcome) => outcome,
+            Err(_) => continue,
+        };
+        let video_result = match outcome {
+            UniOutcome::AudioStream { stream, decoder } => {
+                audio_readers.spawn(read_reliable_audio_rest(
+                    stream,
+                    decoder,
+                    connection.clone(),
+                    frames.clone(),
+                    link.clone(),
+                ));
+                continue;
+            }
+            UniOutcome::Video(res) => res,
+        };
+        let ready = match video_result {
+            Some(Ok((frame, took))) => order.take(frame, took),
+            Some(Err(error)) => Err(error),
             // The peer reset a picture it no longer wants delivered, or the connection went away.
-            Ok(None) | Err(_) => continue,
+            None => continue,
         };
         let ready = match ready {
             Ok(ready) => ready,
@@ -342,30 +402,122 @@ async fn read_videos(connection: quinn::Connection, frames: mpsc::Sender<Receive
     }
 }
 
-/// One video stream's frame and how long it took from its first chunk to its end, or `None` if the stream was reset
-/// before it ended.
-async fn read_video(mut stream: RecvStream, link: Arc<Link>) -> Option<Result<(Frame, Duration), wire::Error>> {
+/// Inspects the first chunk of an incoming unidirectional stream to classify it as either the persistent reliable audio
+/// stream (`Channel::Audio`, host -> client only) or a one-shot video packet stream (`Channel::Video`).
+async fn read_uni_first(mut stream: RecvStream, link: Arc<Link>) -> UniOutcome {
     let mut decoder = FrameDecoder::new(link.peer);
-    let mut began = None;
+    let (first_chunk, began) = loop {
+        match stream.read_chunk(READ_AHEAD, true).await {
+            Ok(Some(chunk)) => {
+                link.received.touch();
+                if chunk.bytes.is_empty() {
+                    continue;
+                }
+                break (chunk, Instant::now());
+            }
+            Ok(None) => return UniOutcome::Video(None),
+            Err(_) => return UniOutcome::Video(None),
+        }
+    };
+
+    let channel_byte = first_chunk.bytes[0];
+    if channel_byte == Channel::Audio as u8 {
+        if !Channel::Audio.sent_by(link.peer) {
+            return UniOutcome::Video(Some(Err(wire::Error::UnexpectedChannel(Channel::Audio))));
+        }
+        decoder.push(&first_chunk.bytes);
+        return UniOutcome::AudioStream { stream, decoder };
+    }
+
+    decoder.push(&first_chunk.bytes);
+    if decoder.pending() > HEADER_LEN + MAX_PAYLOAD {
+        return UniOutcome::Video(Some(Err(wire::Error::Oversize {
+            channel: Channel::Video,
+            length: decoder.pending(),
+        })));
+    }
+    if channel_byte != Channel::Video as u8 {
+        match decoder.next_wire_frame() {
+            Ok(Some(frame)) => return UniOutcome::Video(Some(Err(wire::Error::UnexpectedChannel(frame.channel)))),
+            Ok(None) => {}
+            Err(error) => return UniOutcome::Video(Some(Err(error))),
+        }
+    }
+
     loop {
         match stream.read_chunk(READ_AHEAD, true).await {
             Ok(Some(chunk)) => {
                 link.received.touch();
-                began.get_or_insert_with(Instant::now);
                 decoder.push(&chunk.bytes);
                 if decoder.pending() > HEADER_LEN + MAX_PAYLOAD {
-                    return Some(Err(wire::Error::Oversize { channel: Channel::Video, length: decoder.pending() }));
+                    return UniOutcome::Video(Some(Err(wire::Error::Oversize {
+                        channel: Channel::Video,
+                        length: decoder.pending(),
+                    })));
+                }
+                if channel_byte != Channel::Video as u8 {
+                    match decoder.next_wire_frame() {
+                        Ok(Some(frame)) => {
+                            return UniOutcome::Video(Some(Err(wire::Error::UnexpectedChannel(frame.channel))));
+                        }
+                        Ok(None) => {}
+                        Err(error) => return UniOutcome::Video(Some(Err(error))),
+                    }
                 }
             }
             Ok(None) => break,
-            Err(_) => return None,
+            Err(_) => return UniOutcome::Video(None),
         }
     }
-    let took = began.map_or(Duration::ZERO, |began| began.elapsed());
-    Some(decoder.only_frame().and_then(|frame| match frame.channel {
+    let took = began.elapsed();
+    UniOutcome::Video(Some(decoder.only_frame().and_then(|frame| match frame.channel {
         Channel::Video => Ok((frame, took)),
         other => Err(wire::Error::UnexpectedChannel(other)),
-    }))
+    })))
+}
+
+/// Continuously drains frames from a persistent reliable `Channel::Audio` unidirectional stream.
+async fn read_reliable_audio_rest(
+    mut stream: RecvStream,
+    mut decoder: FrameDecoder,
+    connection: quinn::Connection,
+    frames: mpsc::Sender<Received>,
+    link: Arc<Link>,
+) {
+    loop {
+        loop {
+            match decoder.next_wire_frame() {
+                Ok(Some(frame)) => {
+                    if frame.channel != Channel::Audio {
+                        return fail(
+                            &connection,
+                            &frames,
+                            Error::Wire(wire::Error::UnexpectedChannel(frame.channel)),
+                        )
+                        .await;
+                    }
+                    if frames.send(Ok((frame, Duration::ZERO))).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => return fail(&connection, &frames, Error::Wire(error)).await,
+            }
+        }
+        match stream.read_chunk(READ_AHEAD, true).await {
+            Ok(Some(chunk)) => {
+                link.received.touch();
+                decoder.push(&chunk.bytes);
+            }
+            Ok(None) => {
+                if decoder.pending() > 0 {
+                    fail(&connection, &frames, Error::Wire(wire::Error::Truncated)).await;
+                }
+                return;
+            }
+            Err(_) => return,
+        }
+    }
 }
 
 /// Puts video packets back in `sequence` order: on QUIC each has its own stream, and a short picture finishes before

@@ -140,4 +140,38 @@ struct BindingTests {
     accepted.close()
     connected.close()
   }
+
+  @Test func trySendAudioReliableCrossesOverQuicAboveDatagramMtu() async throws {
+    let host = try Identity.generate()
+    let client = try Identity.generate()
+    let listener = try await Listener.bind(identity: host, port: 0)
+    defer { listener.close() }
+
+    async let accepting = listener.accept()
+    let connected = try await connect(identity: client, host: "localhost", port: listener.port(), hostKey: host.key())
+    let accepted = try await accepting
+    #expect(try await connected.recv().channel == .bottle)
+
+    accepted.admit()
+    accepted.enterSession()
+    connected.enterSession()
+
+    for seq in UInt8(0)..<10 {
+      var payload = Data(repeating: seq, count: 3864)
+      payload[0] = 0x50
+      payload[1] = 0x41
+      payload[2] = seq
+      try accepted.trySendAudioReliable(payload: payload)
+    }
+
+    for seq in UInt8(0)..<10 {
+      let received = try await connected.recv()
+      #expect(received.channel == .audio)
+      #expect(received.payload.count == 3864)
+      #expect(received.payload[2] == seq)
+    }
+
+    accepted.close()
+    connected.close()
+  }
 }

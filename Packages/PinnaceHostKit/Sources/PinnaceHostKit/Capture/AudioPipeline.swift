@@ -26,14 +26,17 @@ public final class AudioPipeline: @unchecked Sendable {
   private static let sampleRate = AudioCodecEngine.sampleRate
   private static let silenceAfterFrames = 4_800 // 100 ms at 48 kHz
   private static let silenceThreshold: Float = 1e-6 // -120 dBFS
-  private static let ringCapacityFrames = 8_192 // ~170.7 ms at 48 kHz
+  private static let ringCapacityFrames = 16_384 // ~341.3 ms at 48 kHz
   private static let ringMask = ringCapacityFrames - 1
-  private static let maxBufferedFrames = 2_880 // 60 ms hard backpressure cap
-  private static let dropTargetFrames = 960 // 20 ms after backpressure trim
+  private static let lowLatencyMaxBufferedFrames = 2_880 // 60 ms hard backpressure cap
+  private static let lowLatencyDropTargetFrames = 960 // 20 ms after backpressure trim
+  private static let qualityPriorityMaxBufferedFrames = 6_720 // 140 ms cap for 20 ms framing + 512f quanta
+  private static let qualityPriorityDropTargetFrames = 1_920 // 40 ms after backpressure trim
 
   public let queue: DispatchQueue
 
   private let send: @Sendable (Data) -> Void
+  private let sendReliable: (@Sendable (Data) -> Void)?
   private let resampler = CanonicalAudioResampler()
   private var engine: AudioCodecEngine
 
@@ -67,16 +70,22 @@ public final class AudioPipeline: @unchecked Sendable {
     enabled: Bool = true,
     initialProfile: AudioProfile = .legacyAACELD,
     queue: DispatchQueue = DispatchQueue(label: "PinnaceHost.audio", qos: .userInteractive),
-    send: @escaping @Sendable (Data) -> Void
+    send: @escaping @Sendable (Data) -> Void,
+    sendReliable: (@Sendable (Data) -> Void)? = nil
   ) {
-    let initialEngine = AudioCodecEngine(profile: initialProfile, requestedBitrate: nil, generation: 0)
-      ?? AudioCodecEngine(profile: .pcmLossless, requestedBitrate: nil, generation: 0)!
+    let initialEngine = AudioCodecEngine(
+      profile: initialProfile,
+      requestedBitrate: nil,
+      generation: 0,
+      deliveryMode: .lowLatency
+    ) ?? AudioCodecEngine(profile: .pcmLossless, requestedBitrate: nil, generation: 0, deliveryMode: .lowLatency)!
     self.queue = queue
     self.send = send
+    self.sendReliable = sendReliable
     self.engine = initialEngine
     self.isEnabled = enabled
     self.ringStorage = [Float](repeating: 0, count: Self.ringCapacityFrames * Self.channels)
-    self.frameScratch = [Float](repeating: 0, count: 480 * Self.channels)
+    self.frameScratch = [Float](repeating: 0, count: 960 * Self.channels)
     queue.setSpecific(key: queueSpecificKey, value: 1)
   }
 
@@ -86,6 +95,10 @@ public final class AudioPipeline: @unchecked Sendable {
 
   public var currentConfig: AudioStreamConfig {
     queue.sync { engine.config }
+  }
+
+  public var currentDeliveryMode: AudioDeliveryMode {
+    queue.sync { engine.deliveryMode }
   }
 
   public func setEnabled(_ on: Bool) {
@@ -103,7 +116,8 @@ public final class AudioPipeline: @unchecked Sendable {
   public func configure(
     profile: AudioProfile,
     bitrate: Int?,
-    pathHint: AudioPathHint
+    pathHint: AudioPathHint,
+    deliveryMode: AudioDeliveryMode = .lowLatency
   ) -> AudioStreamConfig {
     queue.sync {
       guard !isStopped else { return engine.config }
@@ -117,7 +131,8 @@ public final class AudioPipeline: @unchecked Sendable {
       guard let nextEngine = AudioCodecEngine(
         profile: resolved,
         requestedBitrate: bitrate,
-        generation: nextGeneration
+        generation: nextGeneration,
+        deliveryMode: deliveryMode
       ) else {
         return engine.config
       }
@@ -132,7 +147,7 @@ public final class AudioPipeline: @unchecked Sendable {
       ensureFrameScratchCapacityLocked(frames: nextEngine.frameSamples)
 
       audioLog.notice(
-        "Audio profile configured: profile=\(nextEngine.config.profile.rawValue) codec=\(nextEngine.config.codec.rawValue) frameMs=\(nextEngine.config.frameDurationMs) bitrate=\(nextEngine.config.bitrate) gen=\(nextGeneration)"
+        "Audio profile configured: profile=\(nextEngine.config.profile.rawValue) codec=\(nextEngine.config.codec.rawValue) mode=\(nextEngine.deliveryMode.rawValue) frameMs=\(nextEngine.config.frameDurationMs) bitrate=\(nextEngine.config.bitrate) gen=\(nextGeneration)"
       )
 
       if isEnabled, bufferedFrames >= nextEngine.frameSamples, !isPacerActive {
@@ -239,8 +254,14 @@ public final class AudioPipeline: @unchecked Sendable {
     bufferedFrames += framesToWrite
 
     // Hard backpressure cap prevents stale audio buildup if Core Audio bursts or the pacer was delayed.
-    if bufferedFrames > Self.maxBufferedFrames {
-      let drop = bufferedFrames - Self.dropTargetFrames
+    let capFrames = engine.deliveryMode == .qualityPriority
+      ? Self.qualityPriorityMaxBufferedFrames
+      : Self.lowLatencyMaxBufferedFrames
+    if bufferedFrames > capFrames {
+      let target = engine.deliveryMode == .qualityPriority
+        ? Self.qualityPriorityDropTargetFrames
+        : Self.lowLatencyDropTargetFrames
+      let drop = bufferedFrames - target
       advanceRingReadLocked(byFrames: drop)
       pendingDiscontinuity = true
     }
@@ -303,10 +324,10 @@ public final class AudioPipeline: @unchecked Sendable {
         )
         sequence &+= 1
         pendingDiscontinuity = false
-        send(packet.encode())
+        emitPacketLocked(packet.encode())
       } else {
         pendingDiscontinuity = false
-        send(encodedPayload)
+        emitPacketLocked(encodedPayload)
       }
     }
 
@@ -401,9 +422,17 @@ public final class AudioPipeline: @unchecked Sendable {
         payload: Data()
       )
       sequence &+= 1
-      send(packet.encode())
+      emitPacketLocked(packet.encode())
     } else {
-      send(Data())
+      emitPacketLocked(Data())
+    }
+  }
+
+  private func emitPacketLocked(_ data: Data) {
+    if engine.deliveryMode == .qualityPriority, let sendReliable {
+      sendReliable(data)
+    } else {
+      send(data)
     }
   }
 

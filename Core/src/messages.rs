@@ -156,6 +156,10 @@ pub enum Request {
         profile: AudioProfile,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bitrate: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delivery_mode: Option<AudioDeliveryMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mute_host_audio: Option<bool>,
     },
 }
 
@@ -527,6 +531,12 @@ pub enum AudioWireCodec {
     Opus,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioDeliveryMode {
+    LowLatency,
+    QualityPriority,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudioStreamConfig {
@@ -538,6 +548,14 @@ pub struct AudioStreamConfig {
     pub bitrate: u64,
     pub priming_frames: u32,
     pub generation: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_mode: Option<AudioDeliveryMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mute_host_audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_source_rate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -916,8 +934,30 @@ mod tests {
                 display: Some(DisplaySize { width: 2560, height: 1440 }),
             },
             Request::SetDesktopMode { mode: DesktopMode::SingleApp, display: None },
-            Request::SetAudioConfig { profile: AudioProfile::Auto, bitrate: None },
-            Request::SetAudioConfig { profile: AudioProfile::OpusHigh, bitrate: Some(192_000) },
+            Request::SetAudioConfig {
+                profile: AudioProfile::Auto,
+                bitrate: None,
+                delivery_mode: None,
+                mute_host_audio: None,
+            },
+            Request::SetAudioConfig {
+                profile: AudioProfile::OpusHigh,
+                bitrate: Some(192_000),
+                delivery_mode: None,
+                mute_host_audio: None,
+            },
+            Request::SetAudioConfig {
+                profile: AudioProfile::Auto,
+                bitrate: None,
+                delivery_mode: Some(AudioDeliveryMode::QualityPriority),
+                mute_host_audio: Some(false),
+            },
+            Request::SetAudioConfig {
+                profile: AudioProfile::PcmLossless,
+                bitrate: None,
+                delivery_mode: Some(AudioDeliveryMode::LowLatency),
+                mute_host_audio: Some(true),
+            },
         ]
     }
 
@@ -1142,6 +1182,10 @@ mod tests {
                     bitrate: 1_536_000,
                     priming_frames: 0,
                     generation: 1,
+                    delivery_mode: None,
+                    mute_host_audio: None,
+                    capture_source_rate: None,
+                    capture_path: None,
                 },
             },
             Response::AudioConfigApplied {
@@ -1154,6 +1198,26 @@ mod tests {
                     bitrate: 192_000,
                     priming_frames: 312,
                     generation: 2,
+                    delivery_mode: None,
+                    mute_host_audio: None,
+                    capture_source_rate: None,
+                    capture_path: None,
+                },
+            },
+            Response::AudioConfigApplied {
+                config: AudioStreamConfig {
+                    profile: AudioProfile::PcmLossless,
+                    codec: AudioWireCodec::PcmInt16Le,
+                    sample_rate: 48_000,
+                    channels: 2,
+                    frame_duration_ms: 20,
+                    bitrate: 1_536_000,
+                    priming_frames: 0,
+                    generation: 3,
+                    delivery_mode: Some(AudioDeliveryMode::QualityPriority),
+                    mute_host_audio: Some(false),
+                    capture_source_rate: Some(48_000),
+                    capture_path: Some("tap-only-48k-reliable".into()),
                 },
             },
         ]
@@ -1274,13 +1338,38 @@ mod tests {
 
     #[test]
     fn audio_config_extensions_use_key_52_and_feature_17() {
-        let req = Request::SetAudioConfig { profile: AudioProfile::Auto, bitrate: None };
+        let req = Request::SetAudioConfig {
+            profile: AudioProfile::Auto,
+            bitrate: None,
+            delivery_mode: None,
+            mute_host_audio: None,
+        };
         assert_eq!(req.encode().unwrap(), [0xA1, 0x18, 0x34, 0xA1, 0x00, 0x04]);
-        let req_br = Request::SetAudioConfig { profile: AudioProfile::OpusHigh, bitrate: Some(192_000) };
+        let req_br = Request::SetAudioConfig {
+            profile: AudioProfile::OpusHigh,
+            bitrate: Some(192_000),
+            delivery_mode: None,
+            mute_host_audio: None,
+        };
         assert_eq!(
             req_br.encode().unwrap(),
             [0xA1, 0x18, 0x34, 0xA2, 0x00, 0x02, 0x01, 0x1A, 0x00, 0x02, 0xEE, 0x00]
         );
+        let req_v2 = Request::SetAudioConfig {
+            profile: AudioProfile::Auto,
+            bitrate: None,
+            delivery_mode: Some(AudioDeliveryMode::QualityPriority),
+            mute_host_audio: Some(false),
+        };
+        assert_eq!(
+            req_v2.encode().unwrap(),
+            [0xA1, 0x18, 0x34, 0xA3, 0x00, 0x04, 0x02, 0x01, 0x03, 0xF4]
+        );
+        assert_eq!(Request::decode(&req_v2.encode().unwrap()).unwrap(), req_v2);
+        // Reject CBOR null (0xF6) on optional keys 2 and 3.
+        assert!(Request::decode(&[0xA1, 0x18, 0x34, 0xA2, 0x00, 0x04, 0x02, 0xF6]).is_err());
+        assert!(Request::decode(&[0xA1, 0x18, 0x34, 0xA2, 0x00, 0x04, 0x03, 0xF6]).is_err());
+
         let feat = Response::HostFeatures { features: vec![Feature::HighFidelityAudio] };
         assert_eq!(feat.encode().unwrap(), [0xA1, 0x18, 0x2B, 0xA1, 0x00, 0x81, 0x11]);
         let applied = Response::AudioConfigApplied {
@@ -1293,11 +1382,34 @@ mod tests {
                 bitrate: 1_536_000,
                 priming_frames: 0,
                 generation: 1,
+                delivery_mode: None,
+                mute_host_audio: None,
+                capture_source_rate: None,
+                capture_path: None,
             },
         };
         let encoded = applied.encode().unwrap();
         assert_eq!(&encoded[..4], [0xA1, 0x18, 0x34, 0xA1]);
         assert_eq!(Response::decode(&encoded).unwrap(), applied);
+
+        let applied_v2 = Response::AudioConfigApplied {
+            config: AudioStreamConfig {
+                profile: AudioProfile::PcmLossless,
+                codec: AudioWireCodec::PcmInt16Le,
+                sample_rate: 48_000,
+                channels: 2,
+                frame_duration_ms: 20,
+                bitrate: 1_536_000,
+                priming_frames: 0,
+                generation: 3,
+                delivery_mode: Some(AudioDeliveryMode::QualityPriority),
+                mute_host_audio: Some(false),
+                capture_source_rate: Some(48_000),
+                capture_path: Some("tap-only-48k-reliable".into()),
+            },
+        };
+        let encoded_v2 = applied_v2.encode().unwrap();
+        assert_eq!(Response::decode(&encoded_v2).unwrap(), applied_v2);
 
         let desktop_req = Request::SetDesktopMode { mode: DesktopMode::FullDesktop, display: None };
         assert_eq!(desktop_req.encode().unwrap(), [0xA1, 0x18, 0x31, 0xA1, 0x00, 0x01]);

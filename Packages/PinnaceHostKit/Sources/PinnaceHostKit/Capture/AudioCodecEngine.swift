@@ -25,13 +25,20 @@ public final class AudioCodecEngine {
   public let config: AudioStreamConfig
   public let frameSamples: Int
   public let isFramed: Bool
+  public let deliveryMode: AudioDeliveryMode
 
   private var converter: AudioConverterRef?
   private var outputScratch: [UInt8] = []
   private var pcm16Scratch: [UInt8] = []
 
-  public init?(profile: AudioProfile, requestedBitrate: Int?, generation: UInt8) {
+  public init?(
+    profile: AudioProfile,
+    requestedBitrate: Int?,
+    generation: UInt8,
+    deliveryMode: AudioDeliveryMode = .lowLatency
+  ) {
     let resolvedProfile: AudioProfile = profile == .auto ? .pcmLossless : profile
+    let effectiveDeliveryMode: AudioDeliveryMode = resolvedProfile == .legacyAACELD ? .lowLatency : deliveryMode
     let wireCodec: AudioWireCodec
     let frameSamples: Int
     let frameDurationMs: Int
@@ -47,8 +54,13 @@ public final class AudioCodecEngine {
       isFramed = false
     case .pcmLossless, .auto:
       wireCodec = .pcmInt16LE
-      frameSamples = 240
-      frameDurationMs = 5
+      if effectiveDeliveryMode == .qualityPriority {
+        frameSamples = 960
+        frameDurationMs = 20
+      } else {
+        frameSamples = 240
+        frameDurationMs = 5
+      }
       targetBitrate = Self.sampleRate * Self.channels * 16
       isFramed = true
     case .opusHigh:
@@ -67,6 +79,7 @@ public final class AudioCodecEngine {
 
     self.frameSamples = frameSamples
     self.isFramed = isFramed
+    self.deliveryMode = effectiveDeliveryMode
 
     var primingFrames = 0
     var effectiveBitrate = targetBitrate
@@ -229,7 +242,8 @@ public final class AudioCodecEngine {
     }
 
     let encodedSize = Int(packetDescription.mDataByteSize)
-    let maxPayload = AudioPacket.maxDatagramPayloadBytes - AudioPacket.headerSize
+    let packetCap = deliveryMode == .qualityPriority ? AudioPacket.maxReliablePayloadBytes : AudioPacket.maxDatagramPayloadBytes
+    let maxPayload = packetCap - AudioPacket.headerSize
     guard !isFramed || encodedSize <= maxPayload else {
       return nil
     }

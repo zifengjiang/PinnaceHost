@@ -101,6 +101,8 @@ nonisolated final class RelaySession: @unchecked Sendable {
   /// True only once the client identifies extension awareness via `"veil-ext/1"` bottle probe,
   /// `fetchHostFeatures`, or `setDesktopMode`. Official v0.1.1/v0.1.4 clients stay `false`.
   private var supportsDesktopModeResponses = false
+  /// True once the client sends v2 trailing fields (`deliveryMode` or `muteHostAudio`) on `setAudioConfig`.
+  private var supportsAudioConfigV2 = false
 
   /// Outbound frames waiting for the connection. One is handed over at a time, the most urgent first.
   private var outbox: [(frame: Frame, kind: Kind)] = []
@@ -390,8 +392,17 @@ nonisolated final class RelaySession: @unchecked Sendable {
       streamer?.setFitsContent(fits)
     case .setAudio(let on):
       streamer?.setAudio(on)
-    case .setAudioConfig(let profile, let bitrate):
-      if let applied = streamer?.setAudioConfig(profile: profile, bitrate: bitrate) {
+    case .setAudioConfig(let profile, let bitrate, let deliveryMode, let muteHostAudio):
+      if deliveryMode != nil || muteHostAudio != nil {
+        supportsAudioConfigV2 = true
+      }
+      if let applied = streamer?.setAudioConfig(
+        profile: profile,
+        bitrate: bitrate,
+        deliveryMode: deliveryMode,
+        muteHostAudio: muteHostAudio,
+        includeExtendedDiagnostics: supportsAudioConfigV2
+      ) {
         sendControl(.audioConfigApplied(config: applied))
       }
     case .setMaxFPS(let fps):
@@ -668,6 +679,9 @@ nonisolated final class RelaySession: @unchecked Sendable {
         }
         enqueue(Frame(channel: .video, payload: data), kind: .video)
       },
+      sendReliableAudio: { [weak self] data in
+        self?.sendAudioReliable(data)
+      },
       onQuality: { [weak self] in self?.sendControl(.quality($0)) },
       // The core takes a picture on at once and writes it in the background, so most of the backlog is its own.
       backlog: { [weak self] in self.map { $0.pendingVideoBytes + Int($0.connection.videoBacklog()) } ?? 0 },
@@ -764,6 +778,28 @@ nonisolated final class RelaySession: @unchecked Sendable {
       }
       if shouldLog {
         log.warning("Audio datagram send skipped (\(data.count) B): \(error.localizedDescription, privacy: .public)")
+      }
+    }
+  }
+
+  /// Sends paced audio frames over the ordered reliable audio stream (`qualityPriority` mode) for 0% packet loss.
+  private func sendAudioReliable(_ data: Data) {
+    guard !audioStopped.withLock({ $0 }) else { return }
+    do {
+      try connection.trySendAudioReliable(payload: data)
+    } catch PinnaceError.Closed {
+      queue.async { [self] in stop() }
+    } catch {
+      let nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+      let shouldLog = audioWarnLimiter.withLock { last -> Bool in
+        if last == 0 || nowNs >= last &+ 5_000_000_000 {
+          last = nowNs
+          return true
+        }
+        return false
+      }
+      if shouldLog {
+        log.warning("Reliable audio send skipped (\(data.count) B): \(error.localizedDescription, privacy: .public)")
       }
     }
   }

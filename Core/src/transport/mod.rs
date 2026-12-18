@@ -169,6 +169,12 @@ impl Connection {
         self.sender.try_send_audio(frame)
     }
 
+    /// Sends one audio frame on the ordered reliable audio lane (`qualityPriority` mode: persistent QUIC
+    /// unidirectional stream with higher priority than video/control, or ordered stream-carrier audio queue).
+    pub fn try_send_audio_reliable(&self, frame: Frame) -> Result<(), Error> {
+        self.sender.try_send_audio_reliable(frame)
+    }
+
     /// A host calls this as it lets the client in, before it sends `hello`: the client's control messages may be
     /// `wire::MAX_CLIENT_CONTROL` long from here on, where before they were held to `wire::MAX_ADMISSION_CONTROL`.
     /// Changes nothing on a client's connection.
@@ -247,6 +253,18 @@ impl Sender {
         match &self.inner.route {
             Route::Stream(queues) => queues.try_send_audio(frame),
             Route::Quic(route) => route.try_send_audio(frame),
+        }
+    }
+
+    /// Sends one audio frame on the ordered reliable audio lane (`qualityPriority` mode).
+    pub fn try_send_audio_reliable(&self, frame: Frame) -> Result<(), Error> {
+        if frame.channel != Channel::Audio {
+            return Err(Error::Wire(wire::Error::UnexpectedChannel(frame.channel)));
+        }
+        self.inner.link.sent.touch();
+        match &self.inner.route {
+            Route::Stream(queues) => queues.try_send_audio_reliable(frame),
+            Route::Quic(route) => route.try_send_audio_reliable(frame),
         }
     }
 

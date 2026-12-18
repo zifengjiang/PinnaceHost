@@ -233,6 +233,8 @@ private struct Vectors: Codable, Equatable {
       .setDesktopMode(mode: .singleApp, display: nil),
       .setAudioConfig(profile: .auto, bitrate: nil),
       .setAudioConfig(profile: .opusHigh, bitrate: 192_000),
+      .setAudioConfig(profile: .auto, bitrate: nil, deliveryMode: .qualityPriority, muteHostAudio: false),
+      .setAudioConfig(profile: .pcmLossless, bitrate: nil, deliveryMode: .lowLatency, muteHostAudio: true),
     ]
     let responses: [ControlResponse] = [
       .sessionReady(display: DisplaySize(width: 1180, height: 2556), videoCodec: .hevc, audioCodec: .aacELD),
@@ -309,6 +311,20 @@ private struct Vectors: Codable, Equatable {
         bitrate: 192_000,
         primingFrames: 312,
         generation: 2
+      )),
+      .audioConfigApplied(config: AudioStreamConfig(
+        profile: .pcmLossless,
+        codec: .pcmInt16LE,
+        sampleRate: 48_000,
+        channels: 2,
+        frameDurationMs: 20,
+        bitrate: 1_536_000,
+        primingFrames: 0,
+        generation: 3,
+        deliveryMode: .qualityPriority,
+        muteHostAudio: false,
+        captureSourceRate: 48_000,
+        capturePath: "tap-only-48k-reliable"
       )),
       .hostFeatures(features: [.highFidelityAudio]),
     ]

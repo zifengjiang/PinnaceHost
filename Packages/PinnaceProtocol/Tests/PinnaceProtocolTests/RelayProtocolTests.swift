@@ -146,6 +146,8 @@ import Testing
     .setDesktopMode(mode: .singleApp, display: nil),
     .setAudioConfig(profile: .auto, bitrate: nil),
     .setAudioConfig(profile: .opusHigh, bitrate: 192_000),
+    .setAudioConfig(profile: .auto, bitrate: nil, deliveryMode: .qualityPriority, muteHostAudio: false),
+    .setAudioConfig(profile: .pcmLossless, bitrate: 192_000, deliveryMode: .lowLatency, muteHostAudio: true),
   ]
   for request in requests {
     #expect(try decoder.decode(ControlRequest.self, from: encoder.encode(request)) == request)
@@ -228,6 +230,12 @@ import Testing
     .audioConfigApplied(config: AudioStreamConfig(
       profile: .opusHigh, codec: .opus, sampleRate: 48_000, channels: 2,
       frameDurationMs: 10, bitrate: 192_000, primingFrames: 312, generation: 2
+    )),
+    .audioConfigApplied(config: AudioStreamConfig(
+      profile: .pcmLossless, codec: .pcmInt16LE, sampleRate: 48_000, channels: 2,
+      frameDurationMs: 20, bitrate: 1_536_000, primingFrames: 0, generation: 3,
+      deliveryMode: .qualityPriority, muteHostAudio: false,
+      captureSourceRate: 48_000, capturePath: "tap-only-48k-reliable"
     )),
   ]
   for response in responses {
@@ -495,4 +503,23 @@ import Testing
   #expect(throws: WireError.malformed(.audio)) { _ = try AudioPacket(Data(badPCM)) }
   let badSilence = encodedSilence + Data([0x01])
   #expect(throws: WireError.malformed(.audio)) { _ = try AudioPacket(badSilence) }
+
+  // 20 ms (960-frame) reliable PCM16 packet (24 + 3840 = 3864 bytes) fits well under maxReliablePayloadBytes.
+  let pcm20msPayload = Data(repeating: 0x2A, count: 960 * 2 * 2)
+  let pcm20ms = AudioPacket(
+    flags: [],
+    codec: .pcmInt16LE,
+    generation: 5,
+    channels: 2,
+    sampleFrames: 960,
+    sequence: 42,
+    sentAtUs: 999_000,
+    captureDelayUs: 2_100,
+    payload: pcm20msPayload
+  )
+  let encoded20ms = pcm20ms.encode()
+  #expect(encoded20ms.count == 24 + 3840)
+  #expect(encoded20ms.count > AudioPacket.maxDatagramPayloadBytes)
+  #expect(encoded20ms.count <= AudioPacket.maxReliablePayloadBytes)
+  #expect(try AudioPacket(encoded20ms) == pcm20ms)
 }

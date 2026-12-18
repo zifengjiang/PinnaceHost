@@ -26,6 +26,8 @@ public struct AudioPacket: Equatable, Hashable, Sendable {
   public static let headerSize = 24
   /// Conservative payload cap fitting inside Quinn's initial 1200-byte QUIC datagram (1168 - 5B datagram header = 1163B).
   public static let maxDatagramPayloadBytes = 1150
+  /// Maximum audio frame payload on the reliable ordered QUIC/stream lane (`Core/src/wire.rs` `MAX_AUDIO`).
+  public static let maxReliablePayloadBytes = 64 << 10
 
   public var flags: AudioPacketFlags
   public var codec: AudioWireCodec

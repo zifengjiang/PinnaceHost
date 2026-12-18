@@ -239,6 +239,18 @@ impl Connection {
         Ok(())
     }
 
+    /// Sends one audio packet on the ordered reliable audio lane (`qualityPriority` mode: persistent high-priority
+    /// QUIC unidirectional stream or stream-carrier audio queue) so packets above datagram MTU arrive with 0% loss.
+    pub fn try_send_audio_reliable(&self, payload: Vec<u8>) -> Result<(), PinnaceError> {
+        if *self.closed.borrow() {
+            return Err(PinnaceError::Closed);
+        }
+        let frame = wire::Frame::new(Channel::Audio, payload).map_err(transport::Error::from)?;
+        let _entered = RUNTIME.enter();
+        self.sender.try_send_audio_reliable(frame)?;
+        Ok(())
+    }
+
     /// The next frame from the peer. Pings are answered and not returned. After an error the connection is done.
     pub async fn recv(&self) -> Result<Frame, PinnaceError> {
         on_runtime(async {

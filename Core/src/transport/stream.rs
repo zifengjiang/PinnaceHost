@@ -51,6 +51,14 @@ impl Queues {
         }
     }
 
+    pub(super) fn try_send_audio_reliable(&self, frame: Frame) -> Result<(), Error> {
+        match self.audio.try_send(frame) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => Err(Error::QuicConfig("reliable audio queue full".into())),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(Error::Closed),
+        }
+    }
+
     pub(super) fn pong(&self, pong: Frame) {
         self.pong.send_replace(Some(pong));
     }
@@ -161,7 +169,7 @@ where
     let link = Link::new(peer);
     let (pong, pong_receiver) = watch::channel(None);
     let (urgent, urgent_receiver) = mpsc::channel(QUEUE);
-    let (audio, audio_receiver) = mpsc::channel(QUEUE);
+    let (audio, audio_receiver) = mpsc::channel(128);
     let (bulk, bulk_receiver) = mpsc::channel(QUEUE);
     let sender = Sender::new(Route::Stream(Queues { link: link.clone(), pong, urgent, audio, bulk }), link.clone());
     let queues =
