@@ -131,8 +131,8 @@ struct DesktopModeControllerTests {
     }
   }
 
-  @Test("DisplayMirrorController mirrors single physical display and atomically restores it")
-  func mirrorSinglePhysicalDisplayAndRestore() async {
+  @Test("DisplayMirrorController disables hardware mirroring by default and performs zero display transactions")
+  func mirrorDisabledByDefaultPerformsNoTransactions() async {
     let physicalID: CGDirectDisplayID = 1
     let virtualID: CGDirectDisplayID = 9001
     let topo = FakeMirrorTopology(
@@ -143,6 +143,36 @@ struct DesktopModeControllerTests {
       mainID: physicalID
     )
     let controller = DisplayMirrorController(backend: topo.makeBackend())
+    #expect(!controller.hardwareMirroringEnabled)
+
+    let outcome = await controller.mirrorPhysicalDisplays(onto: virtualID)
+    if case .failed = outcome {
+      #expect(!controller.isMirroring)
+      #expect(controller.mirroredMasterID == nil)
+      #expect(topo.transactions.isEmpty)
+      #expect(topo.displays[physicalID]?.mirrorMaster == kCGNullDirectDisplay)
+      #expect(topo.mainID == physicalID)
+    } else {
+      Issue.record("Expected hardware mirroring to be disabled by default")
+    }
+
+    let restored = await controller.restore(relocatingVirtualDisplay: virtualID)
+    #expect(!restored)
+    #expect(topo.transactions.isEmpty)
+  }
+
+  @Test("DisplayMirrorController mirrors single physical display and atomically restores it when opted in")
+  func mirrorSinglePhysicalDisplayAndRestore() async {
+    let physicalID: CGDirectDisplayID = 1
+    let virtualID: CGDirectDisplayID = 9001
+    let topo = FakeMirrorTopology(
+      displays: [
+        .init(id: physicalID, bounds: CGRect(x: 0, y: 0, width: 1512, height: 982), mirrorMaster: kCGNullDirectDisplay),
+        .init(id: virtualID, bounds: CGRect(x: 1512, y: 0, width: 1280, height: 720), mirrorMaster: kCGNullDirectDisplay),
+      ],
+      mainID: physicalID
+    )
+    let controller = DisplayMirrorController(backend: topo.makeBackend(), hardwareMirroringEnabled: true)
 
     let outcome = await controller.mirrorPhysicalDisplays(onto: virtualID)
     #expect(outcome == .mirrored(physicalCount: 1))
@@ -188,7 +218,7 @@ struct DesktopModeControllerTests {
       ],
       mainID: mainID
     )
-    let controller = DisplayMirrorController(backend: topo.makeBackend())
+    let controller = DisplayMirrorController(backend: topo.makeBackend(), hardwareMirroringEnabled: true)
 
     let outcome = await controller.mirrorPhysicalDisplays(onto: virtualID)
     #expect(outcome == .mirrored(physicalCount: 3))
@@ -214,7 +244,7 @@ struct DesktopModeControllerTests {
       displays: [.init(id: virtualID, bounds: CGRect(x: 0, y: 0, width: 1280, height: 720), mirrorMaster: kCGNullDirectDisplay)],
       mainID: virtualID
     )
-    let headlessController = DisplayMirrorController(backend: headlessTopo.makeBackend())
+    let headlessController = DisplayMirrorController(backend: headlessTopo.makeBackend(), hardwareMirroringEnabled: true)
     let headlessOutcome = await headlessController.mirrorPhysicalDisplays(onto: virtualID)
     #expect(headlessOutcome == .headless)
     #expect(!headlessController.isMirroring)
@@ -229,7 +259,7 @@ struct DesktopModeControllerTests {
       mainID: physicalID
     )
     failingTopo.nextTransactionError = .failure
-    let failingController = DisplayMirrorController(backend: failingTopo.makeBackend())
+    let failingController = DisplayMirrorController(backend: failingTopo.makeBackend(), hardwareMirroringEnabled: true)
     if case .failed = await failingController.mirrorPhysicalDisplays(onto: virtualID) {
       #expect(!failingController.isMirroring)
       #expect(failingTopo.mainID == physicalID)
@@ -252,6 +282,7 @@ struct DesktopModeControllerTests {
   private final class Harness {
     let virtualID: CGDirectDisplayID = 9001
     let mainID: CGDirectDisplayID = 1
+    let allowHardwareMirroring: Bool
     var stage: DesktopModeController.VirtualStageSnapshot
     var mirrorOutcome: DisplayMirrorController.MirrorOutcome = .mirrored(physicalCount: 1)
     var fallbackMain: (id: CGDirectDisplayID, size: DisplaySize)? = (1, DisplaySize(width: 3024, height: 1964))
@@ -266,13 +297,18 @@ struct DesktopModeControllerTests {
     var privacyPolicies: [(kept: Set<CGDirectDisplayID>, passThrough: Set<CGDirectDisplayID>, holdDock: Bool)] = []
     var setModeSuspension: CheckedContinuation<Void, Never>?
     var mirrorResumeContinuation: CheckedContinuation<Void, Never>?
+    var restoreWindowsSuspension: CheckedContinuation<Void, Never>?
+    var restoreWindowsResumeContinuation: CheckedContinuation<Void, Never>?
 
     lazy var controller: DesktopModeController = {
-      let controller = DesktopModeController(hooks: makeHooks())
-      return controller
+      DesktopModeController(hooks: makeHooks(), allowHardwareMirroring: allowHardwareMirroring)
     }()
 
-    init(initialSize: DisplaySize = DisplaySize(width: 1180, height: 2556)) {
+    init(
+      initialSize: DisplaySize = DisplaySize(width: 1180, height: 2556),
+      allowHardwareMirroring: Bool = DesktopModeController.defaultAllowHardwareMirroring
+    ) {
+      self.allowHardwareMirroring = allowHardwareMirroring
       self.stage = DesktopModeController.VirtualStageSnapshot(
         id: virtualID,
         geometry: initialSize,
@@ -327,6 +363,13 @@ struct DesktopModeControllerTests {
         fallbackMainDisplay: { self.fallbackMain },
         restoreSingleAppWindows: { rect in
           self.events.append("restoreWindows:\(Int(rect.minX))x\(Int(rect.width))")
+          if let started = self.restoreWindowsSuspension {
+            self.restoreWindowsSuspension = nil
+            await withCheckedContinuation { (next: CheckedContinuation<Void, Never>) in
+              self.restoreWindowsResumeContinuation = next
+              started.resume()
+            }
+          }
         },
         setStageWindowsFullDesktop: { enabled in
           self.events.append("stageFullDesktop:\(enabled)")
@@ -377,9 +420,178 @@ struct DesktopModeControllerTests {
     }
   }
 
-  @Test("Tier 1 fullDesktop enter -> resize -> singleApp exit restores geometry, privacy, DockHold, and capture filter")
-  func tier1EnterResizeAndExitRoundTrip() async throws {
+  @Test("Default fullDesktop uses safe Tier 2 main display direct capture with zero mirror configurations")
+  func defaultTier2EnterResizeExitAndTeardownWithoutMirroring() async throws {
     let harness = Harness(initialSize: DisplaySize(width: 1180, height: 2556))
+    harness.fallbackMain = (id: harness.mainID, size: DisplaySize(width: 3024, height: 1964))
+    let controller = harness.controller
+    #expect(!controller.allowHardwareMirroring)
+
+    // Enter fullDesktop at 3840x2160 -> Tier 2 direct main display capture without touching display mirror config.
+    await controller.setMode(.fullDesktop, display: DisplaySize(width: 3840, height: 2160))
+
+    #expect(controller.mode == .fullDesktop)
+    #expect(controller.backend == .fullDesktopMainDisplayFallback(displayID: harness.mainID))
+    #expect(controller.activeCaptureDisplayID == harness.mainID)
+    #expect(controller.activeDisplaySize == DisplaySize(width: 3024, height: 1964))
+    #expect(harness.captureTargets.last == ScreenStreamer.CaptureTarget(
+      displayID: harness.mainID,
+      menuBarHeight: 0,
+      geometry: DisplaySize(width: 3024, height: 1964),
+      desktopMode: .fullDesktop
+    ))
+    #expect(harness.broadcasts.last?.mode == .fullDesktop)
+    #expect(harness.broadcasts.last?.display == DisplaySize(width: 3024, height: 1964))
+    #expect(harness.showsWindows.last == true)
+    #expect(harness.privacyPolicies.last?.kept == [])
+    #expect(harness.privacyPolicies.last?.passThrough == [harness.mainID])
+    #expect(harness.privacyPolicies.last?.holdDock == false)
+
+    let restoreIdx = try #require(harness.events.firstIndex { $0.hasPrefix("restoreWindows:") })
+    let privacyIdx = try #require(harness.events.firstIndex { $0.hasPrefix("privacy:") })
+    let captureIdx = try #require(harness.events.firstIndex { $0.hasPrefix("setCaptureTarget:") })
+    #expect(restoreIdx < privacyIdx)
+    #expect(privacyIdx < captureIdx)
+
+    // Resize while in Tier 2 preserves physical aspect ratio and never invokes StageWindows resize.
+    await controller.resize(to: DisplaySize(width: 1920, height: 1080))
+    #expect(controller.activeDisplaySize == DisplaySize(width: 1662, height: 1080))
+    #expect(harness.resizedGeometries.last == DisplaySize(width: 1662, height: 1080))
+    #expect(!harness.events.contains("stageWillResize"))
+    #expect(!harness.events.contains("stageResized"))
+
+    // Exit back to singleApp restores original 1180x2556 and StageWindows single-app policy.
+    await controller.setMode(.singleApp, display: nil)
+    #expect(controller.mode == .singleApp)
+    #expect(controller.backend == .singleApp)
+    #expect(controller.activeCaptureDisplayID == harness.virtualID)
+    #expect(controller.activeDisplaySize == DisplaySize(width: 1180, height: 2556))
+    #expect(harness.captureTargets.last == ScreenStreamer.CaptureTarget(
+      displayID: harness.virtualID,
+      menuBarHeight: 24,
+      geometry: DisplaySize(width: 1180, height: 2556),
+      desktopMode: .singleApp
+    ))
+    #expect(harness.privacyPolicies.last?.kept == [harness.virtualID])
+    #expect(harness.privacyPolicies.last?.passThrough == [])
+    #expect(harness.privacyPolicies.last?.holdDock == true)
+    #expect(harness.broadcasts.last?.mode == .singleApp)
+    #expect(harness.broadcasts.last?.display == DisplaySize(width: 1180, height: 2556))
+
+    // Re-enter fullDesktop and disconnect cleanly.
+    await controller.setMode(.fullDesktop, display: DisplaySize(width: 2560, height: 1440))
+    #expect(controller.backend == .fullDesktopMainDisplayFallback(displayID: harness.mainID))
+    let firstTeardown = await controller.teardownOnLastSessionEnd()
+    let secondTeardown = await controller.teardownOnLastSessionEnd()
+    #expect(firstTeardown == true)
+    #expect(secondTeardown == false)
+    #expect(controller.mode == .singleApp)
+    #expect(controller.backend == .singleApp)
+
+    // Entire enter -> resize -> exit -> re-enter -> teardown lifecycle never touches mirroring or virtual reconfiguration.
+    #expect(!harness.events.contains { $0.hasPrefix("mirror:") })
+    #expect(!harness.events.contains { $0.hasPrefix("restoreMirror:") })
+    #expect(!harness.events.contains { $0.hasPrefix("configureVirtualDisplay:") })
+  }
+
+  @Test("Default headless Mac enters virtual headless fullDesktop without hardware mirroring")
+  func defaultHeadlessFullDesktopWithoutMirroring() async {
+    let harnessWhenMainEqualsVirtual = Harness()
+    harnessWhenMainEqualsVirtual.fallbackMain = (
+      id: harnessWhenMainEqualsVirtual.virtualID,
+      size: DisplaySize(width: 2560, height: 1440)
+    )
+    let controllerA = harnessWhenMainEqualsVirtual.controller
+
+    await controllerA.setMode(.fullDesktop, display: DisplaySize(width: 2560, height: 1440))
+    #expect(controllerA.mode == .fullDesktop)
+    #expect(controllerA.backend == .fullDesktopVirtualHeadless(displayID: harnessWhenMainEqualsVirtual.virtualID))
+    #expect(controllerA.activeCaptureDisplayID == harnessWhenMainEqualsVirtual.virtualID)
+    #expect(harnessWhenMainEqualsVirtual.privacyPolicies.last?.kept == [harnessWhenMainEqualsVirtual.virtualID])
+    #expect(harnessWhenMainEqualsVirtual.privacyPolicies.last?.passThrough == [])
+    #expect(harnessWhenMainEqualsVirtual.privacyPolicies.last?.holdDock == false)
+    #expect(await controllerA.teardownOnLastSessionEnd() == true)
+    #expect(!harnessWhenMainEqualsVirtual.events.contains { $0.hasPrefix("mirror:") })
+    #expect(!harnessWhenMainEqualsVirtual.events.contains { $0.hasPrefix("restoreMirror:") })
+
+    let harnessWhenNoMain = Harness()
+    harnessWhenNoMain.fallbackMain = nil
+    let controllerB = harnessWhenNoMain.controller
+
+    await controllerB.setMode(.fullDesktop, display: DisplaySize(width: 2560, height: 1440))
+    #expect(controllerB.mode == .fullDesktop)
+    #expect(controllerB.backend == .fullDesktopVirtualHeadless(displayID: harnessWhenNoMain.virtualID))
+    #expect(await controllerB.teardownOnLastSessionEnd() == true)
+    #expect(!harnessWhenNoMain.events.contains { $0.hasPrefix("mirror:") })
+    #expect(!harnessWhenNoMain.events.contains { $0.hasPrefix("restoreMirror:") })
+  }
+
+  @Test("Default Tier 2 disconnect teardown awaits in-flight transition without calling restoreMirror")
+  func defaultTier2TeardownSerializesWithoutMirrorRestore() async {
+    let harness = Harness()
+    let controller = harness.controller
+
+    var setModeTask: Task<Void, Never>?
+    await withCheckedContinuation { (started: CheckedContinuation<Void, Never>) in
+      harness.restoreWindowsSuspension = started
+      setModeTask = Task { @MainActor in
+        await controller.setMode(.fullDesktop, display: DisplaySize(width: 2560, height: 1440))
+      }
+    }
+
+    let resizeTask = Task { @MainActor in
+      await controller.resize(to: DisplaySize(width: 3840, height: 2160))
+    }
+    await Task.yield()
+
+    let teardownTask = Task { @MainActor in
+      await controller.teardownOnLastSessionEnd()
+    }
+    await Task.yield()
+
+    harness.restoreWindowsResumeContinuation?.resume()
+    harness.restoreWindowsResumeContinuation = nil
+
+    await setModeTask?.value
+    await resizeTask.value
+    let firstTeardown = await teardownTask.value
+
+    #expect(firstTeardown == true)
+    #expect(controller.mode == .singleApp)
+    #expect(controller.backend == .singleApp)
+    #expect(controller.activeCaptureDisplayID == nil)
+    #expect(harness.resizedGeometries.isEmpty)
+    #expect(!harness.events.contains { $0.hasPrefix("mirror:") })
+    #expect(!harness.events.contains { $0.hasPrefix("restoreMirror:") })
+
+    let secondTeardown = await controller.teardownOnLastSessionEnd()
+    #expect(secondTeardown == false)
+    #expect(controller.mode == .singleApp)
+  }
+
+  @Test("Duplicate setDesktopMode calls in default Tier 2 mode are idempotent and never invoke mirroring")
+  func defaultDuplicateSetModeIdempotency() async {
+    let harness = Harness()
+    harness.fallbackMain = (id: harness.mainID, size: DisplaySize(width: 3024, height: 1964))
+    let controller = harness.controller
+
+    await controller.setMode(.singleApp, display: nil)
+    #expect(harness.captureTargets.isEmpty)
+
+    await controller.setMode(.fullDesktop, display: DisplaySize(width: 2560, height: 1440))
+    #expect(harness.captureTargets.count == 1)
+
+    await controller.setMode(.fullDesktop, display: nil)
+    await controller.setMode(.fullDesktop, display: DisplaySize(width: 2560, height: 1440))
+    #expect(harness.captureTargets.count == 1)
+    #expect(harness.resizedGeometries.isEmpty)
+    #expect(!harness.events.contains { $0.hasPrefix("mirror:") })
+    #expect(!harness.events.contains { $0.hasPrefix("restoreMirror:") })
+  }
+
+  @Test("Opt-in Tier 1 fullDesktop enter -> resize -> singleApp exit restores geometry, privacy, DockHold, and capture filter")
+  func tier1EnterResizeAndExitRoundTrip() async throws {
+    let harness = Harness(initialSize: DisplaySize(width: 1180, height: 2556), allowHardwareMirroring: true)
     let controller = harness.controller
 
     // Enter fullDesktop at 2560x1440.
@@ -440,9 +652,9 @@ struct DesktopModeControllerTests {
     #expect(harness.broadcasts.last?.display == DisplaySize(width: 1180, height: 2556))
   }
 
-  @Test("Tier 2 main display fallback activates cleanly when virtual mirroring fails")
+  @Test("Opt-in Tier 1 falls back to Tier 2 main display cleanly when virtual mirroring fails")
   func tier2FallbackOnMirrorFailure() async {
-    let harness = Harness(initialSize: DisplaySize(width: 1180, height: 2556))
+    let harness = Harness(initialSize: DisplaySize(width: 1180, height: 2556), allowHardwareMirroring: true)
     harness.mirrorOutcome = .failed("CGCompleteDisplayConfiguration error -1")
     harness.fallbackMain = (id: harness.mainID, size: DisplaySize(width: 3024, height: 1964))
     let controller = harness.controller
@@ -470,9 +682,9 @@ struct DesktopModeControllerTests {
     #expect(harness.captureTargets.last?.desktopMode == .singleApp)
   }
 
-  @Test("Headless Mac keeps virtual display uncovered in fullDesktop mode")
+  @Test("Opt-in Tier 1 headless Mac keeps virtual display uncovered in fullDesktop mode")
   func headlessFullDesktopPolicy() async {
-    let harness = Harness()
+    let harness = Harness(allowHardwareMirroring: true)
     harness.mirrorOutcome = .headless
     let controller = harness.controller
 
@@ -483,9 +695,9 @@ struct DesktopModeControllerTests {
     #expect(harness.privacyPolicies.last?.holdDock == false)
   }
 
-  @Test("Disconnect teardown awaits in-flight transition, unmirrors cleanly, and is idempotent")
+  @Test("Opt-in Tier 1 disconnect teardown awaits in-flight transition, unmirrors cleanly, and is idempotent")
   func teardownSerializesAndIsIdempotent() async {
-    let harness = Harness()
+    let harness = Harness(allowHardwareMirroring: true)
     let controller = harness.controller
 
     var setModeTask: Task<Void, Never>?
@@ -528,9 +740,9 @@ struct DesktopModeControllerTests {
     #expect(controller.mode == .singleApp)
   }
 
-  @Test("Duplicate setDesktopMode calls are idempotent")
+  @Test("Opt-in Tier 1 duplicate setDesktopMode calls are idempotent")
   func duplicateSetModeIdempotency() async {
-    let harness = Harness()
+    let harness = Harness(allowHardwareMirroring: true)
     let controller = harness.controller
 
     // Duplicate singleApp stays singleApp without restarting capture.

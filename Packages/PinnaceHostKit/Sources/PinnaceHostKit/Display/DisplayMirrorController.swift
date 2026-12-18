@@ -8,6 +8,12 @@ private let log = Logger.host("DisplayMirror")
 
 /// Manages temporarily mirroring physical Mac displays onto the session's `VirtualDisplay` for `.fullDesktop` mode,
 /// and atomically restoring the original display topology on exit or disconnect.
+///
+/// Tier 1 hardware mirroring (`CGConfigureDisplayMirrorOfDisplay` / `CGCompleteDisplayConfiguration`) is disabled by
+/// default (`defaultHardwareMirroringEnabled == false`) because on macOS 27.4 (`26D5036g`) SkyLight
+/// (`SLSCompleteDisplayConfigurationWithOption` -> `PKGTransactionSetMenuBars` ->
+/// `PKGManagedMenuSpaceSetNeedsMenuBarRebuildType`) can deadlock against `com.apple.coreanimation.render-server`
+/// (`CA::Render::Fence::resolve_batches`) and trigger a 40-second WindowServer Watchdog crash.
 @MainActor
 public final class DisplayMirrorController {
   public struct DisplaySnapshot: Equatable, Sendable {
@@ -103,14 +109,26 @@ public final class DisplayMirrorController {
     )
   }
 
+  /// Disabled by default as a P0 workaround for a macOS 27.4 (`26D5036g`) SkyLight/WindowServer Watchdog deadlock:
+  /// `CGCompleteDisplayConfiguration` (`SLSCompleteDisplayConfigurationWithOption`) during mirror changes can deadlock
+  /// `ws_main_thread` (`PKGTransactionSetMenuBars` -> `PKGManagedMenuSpaceSetNeedsMenuBarRebuildType` ->
+  /// `-[CAContext dealloc]` -> `CA::Transaction::commit()`) against `com.apple.coreanimation.render-server`
+  /// (`CA::Render::Fence::resolve_batches`).
+  public static let defaultHardwareMirroringEnabled = false
+
   private let backend: Backend
+  public let hardwareMirroringEnabled: Bool
   public private(set) var activeSnapshot: [DisplaySnapshot] = []
   public private(set) var mirroredMasterID: CGDirectDisplayID?
 
   public var isMirroring: Bool { mirroredMasterID != nil }
 
-  public init(backend: Backend = .live) {
+  public init(
+    backend: Backend = .live,
+    hardwareMirroringEnabled: Bool = DisplayMirrorController.defaultHardwareMirroringEnabled
+  ) {
     self.backend = backend
+    self.hardwareMirroringEnabled = hardwareMirroringEnabled
   }
 
   /// Mirrors all online displays (other than `masterID` and `extraExcluded`) onto `masterID` after placing `masterID`
@@ -119,6 +137,10 @@ public final class DisplayMirrorController {
     onto masterID: CGDirectDisplayID,
     excluding extraExcluded: Set<CGDirectDisplayID> = []
   ) async -> MirrorOutcome {
+    guard hardwareMirroringEnabled else {
+      log.notice("Skipping Tier 1 hardware display mirroring onto \(masterID): disabled by default due to macOS 27.4 WindowServer deadlock")
+      return .failed("Hardware display mirroring disabled by default (macOS 27.4 WindowServer deadlock workaround)")
+    }
     if mirroredMasterID == masterID {
       return activeSnapshot.isEmpty ? .headless : .mirrored(physicalCount: activeSnapshot.count)
     }
@@ -181,7 +203,11 @@ public final class DisplayMirrorController {
   /// Atomically unmirrors previously mirrored physical displays and restores their original origins.
   @discardableResult
   public func restore(relocatingVirtualDisplay virtualID: CGDirectDisplayID? = nil) async -> Bool {
-    guard let masterID = mirroredMasterID else { return false }
+    guard hardwareMirroringEnabled, let masterID = mirroredMasterID else {
+      activeSnapshot = []
+      mirroredMasterID = nil
+      return false
+    }
     let snapshots = activeSnapshot
     let online = Set(backend.onlineDisplayIDs())
 
