@@ -231,6 +231,8 @@ private struct Vectors: Codable, Equatable {
       .setDesktopMode(mode: .fullDesktop, display: nil),
       .setDesktopMode(mode: .fullDesktop, display: DisplaySize(width: 2560, height: 1440)),
       .setDesktopMode(mode: .singleApp, display: nil),
+      .setAudioConfig(profile: .auto, bitrate: nil),
+      .setAudioConfig(profile: .opusHigh, bitrate: 192_000),
     ]
     let responses: [ControlResponse] = [
       .sessionReady(display: DisplaySize(width: 1180, height: 2556), videoCodec: .hevc, audioCodec: .aacELD),
@@ -288,6 +290,27 @@ private struct Vectors: Codable, Equatable {
       .cursorShape(shape: .iBeam),
       .desktopMode(mode: .fullDesktop, display: DisplaySize(width: 2560, height: 1440)),
       .desktopMode(mode: .singleApp, display: DisplaySize(width: 1180, height: 2556)),
+      .audioConfigApplied(config: AudioStreamConfig(
+        profile: .pcmLossless,
+        codec: .pcmInt16LE,
+        sampleRate: 48_000,
+        channels: 2,
+        frameDurationMs: 5,
+        bitrate: 1_536_000,
+        primingFrames: 0,
+        generation: 1
+      )),
+      .audioConfigApplied(config: AudioStreamConfig(
+        profile: .opusHigh,
+        codec: .opus,
+        sampleRate: 48_000,
+        channels: 2,
+        frameDurationMs: 10,
+        bitrate: 192_000,
+        primingFrames: 312,
+        generation: 2
+      )),
+      .hostFeatures(features: [.highFidelityAudio]),
     ]
     let messages = try requests.map { Message(direction: "request", cbor: hex(try CBOREncoder().encode($0))) }
       + responses.map { Message(direction: "response", cbor: hex(try CBOREncoder().encode($0))) }

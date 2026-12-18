@@ -144,6 +144,8 @@ import Testing
     .subscribeCursorShape,
     .setDesktopMode(mode: .fullDesktop, display: DisplaySize(width: 3840, height: 2160)),
     .setDesktopMode(mode: .singleApp, display: nil),
+    .setAudioConfig(profile: .auto, bitrate: nil),
+    .setAudioConfig(profile: .opusHigh, bitrate: 192_000),
   ]
   for request in requests {
     #expect(try decoder.decode(ControlRequest.self, from: encoder.encode(request)) == request)
@@ -211,6 +213,7 @@ import Testing
     .hostFeatures(features: [.launcher, .dynamicStreamControl, .richClipboard, .fileTransfer, .windowSettled, .clipboard]),
     .hostFeatures(features: [.stylusPressure, .authApproval, .processRecovery, .cursorShape]),
     .hostFeatures(features: [.fullDesktop]),
+    .hostFeatures(features: [.fullDesktop, .highFidelityAudio]),
     .authPromptDetected(prompt: AuthPromptInfo(id: "a1", kind: .sudo, appName: "Terminal", bundleID: nil, reason: "sudo")),
     .authPromptDismissed(id: "a1"),
     .authPromptResult(id: "a1", ok: true, reason: nil),
@@ -218,6 +221,14 @@ import Testing
     .cursorShape(shape: .pointingHand),
     .desktopMode(mode: .fullDesktop, display: DisplaySize(width: 3840, height: 2160)),
     .desktopMode(mode: .singleApp, display: DisplaySize(width: 1200, height: 2622)),
+    .audioConfigApplied(config: AudioStreamConfig(
+      profile: .pcmLossless, codec: .pcmInt16LE, sampleRate: 48_000, channels: 2,
+      frameDurationMs: 5, bitrate: 1_536_000, primingFrames: 0, generation: 1
+    )),
+    .audioConfigApplied(config: AudioStreamConfig(
+      profile: .opusHigh, codec: .opus, sampleRate: 48_000, channels: 2,
+      frameDurationMs: 10, bitrate: 192_000, primingFrames: 312, generation: 2
+    )),
   ]
   for response in responses {
     #expect(try decoder.decode(ControlResponse.self, from: encoder.encode(response)) == response)
@@ -417,6 +428,7 @@ import Testing
   #expect(ControlRequest.restartManagedService(service: .orca).phases == [.session])
   #expect(ControlRequest.subscribeCursorShape.phases == [.session])
   #expect(ControlRequest.setDesktopMode(mode: .fullDesktop, display: nil).phases == [.session])
+  #expect(ControlRequest.setAudioConfig(profile: .auto, bitrate: nil).phases == [.session])
 }
 
 @Test func videoPacketRoundTrip() throws {
@@ -435,4 +447,52 @@ import Testing
   #expect(throws: WireError.malformed(.video)) { try VideoPacket(header) }
   #expect(throws: WireError.malformed(.video)) { try VideoPacket(header + Data([0, 0, 0, 0])) }
   #expect(throws: WireError.malformed(.video)) { try VideoPacket(header + Data([0, 0, 0, 5, 1, 2])) }
+}
+
+@Test func audioPacketRoundTripAndValidation() throws {
+  let pcmPayload = Data(repeating: 0x3C, count: 960)
+  let pcm = AudioPacket(
+    flags: [.discontinuity],
+    codec: .pcmInt16LE,
+    generation: 3,
+    channels: 2,
+    sampleFrames: 240,
+    sequence: 0x0102_0304,
+    sentAtUs: 0x0011_2233_4455_6677,
+    captureDelayUs: 4_500,
+    payload: pcmPayload
+  )
+  let encodedPCM = pcm.encode()
+  #expect(encodedPCM.count == 24 + 960)
+  #expect(AudioPacket.hasMagicHeader(encodedPCM))
+  #expect(!AudioPacket.hasMagicHeader(Data([0x01, 0x02])))
+  #expect(try AudioPacket(encodedPCM) == pcm)
+
+  let silence = AudioPacket(
+    flags: [.silence],
+    codec: .opus,
+    generation: 4,
+    channels: 2,
+    sampleFrames: 0,
+    sequence: 99,
+    sentAtUs: 123_456,
+    captureDelayUs: 0,
+    payload: Data()
+  )
+  let encodedSilence = silence.encode()
+  #expect(encodedSilence.count == 24)
+  #expect(try AudioPacket(encodedSilence) == silence)
+
+  // Malformed variants: short header, bad magic, unknown flags, non-empty silence, wrong PCM byte count.
+  #expect(throws: WireError.malformed(.audio)) { _ = try AudioPacket(Data(count: 23)) }
+  var badMagic = encodedPCM
+  badMagic[0] = 0x00
+  #expect(throws: WireError.malformed(.audio)) { _ = try AudioPacket(badMagic) }
+  var badFlags = encodedPCM
+  badFlags[2] = 0x04
+  #expect(throws: WireError.malformed(.audio)) { _ = try AudioPacket(badFlags) }
+  let badPCM = encodedPCM.dropLast(2)
+  #expect(throws: WireError.malformed(.audio)) { _ = try AudioPacket(Data(badPCM)) }
+  let badSilence = encodedSilence + Data([0x01])
+  #expect(throws: WireError.malformed(.audio)) { _ = try AudioPacket(badSilence) }
 }

@@ -743,7 +743,7 @@ final class HostModel {
       },
       extendedFeatures: [
         .dynamicStreamControl, .richClipboard, .fileTransfer, .windowSettled, .clipboard,
-        .stylusPressure, .authApproval, .processRecovery, .cursorShape, .fullDesktop,
+        .stylusPressure, .authApproval, .processRecovery, .cursorShape, .fullDesktop, .highFidelityAudio,
       ],
       onBeginSession: { [weak self] id, options, role, key in
         guard let self else { throw CancellationError() }

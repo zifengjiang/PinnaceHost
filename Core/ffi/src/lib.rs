@@ -227,6 +227,18 @@ impl Connection {
         Ok(())
     }
 
+    /// Sends one audio packet synchronously on the connection's audio lane (QUIC datagram or stream audio queue)
+    /// without waiting behind video or control writes.
+    pub fn try_send_audio(&self, payload: Vec<u8>) -> Result<(), PinnaceError> {
+        if *self.closed.borrow() {
+            return Err(PinnaceError::Closed);
+        }
+        let frame = wire::Frame::new(Channel::Audio, payload).map_err(transport::Error::from)?;
+        let _entered = RUNTIME.enter();
+        self.sender.try_send_audio(frame)?;
+        Ok(())
+    }
+
     /// The next frame from the peer. Pings are answered and not returned. After an error the connection is done.
     pub async fn recv(&self) -> Result<Frame, PinnaceError> {
         on_runtime(async {

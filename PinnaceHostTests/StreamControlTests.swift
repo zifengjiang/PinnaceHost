@@ -105,4 +105,52 @@ nonisolated struct StreamControlTests {
       #expect(streamer.currentTarget == restoredTarget)
     }
   }
+
+  @Test("setCaptureTarget and displayResized preserve active high-fidelity audio config without reinitializing")
+  func desktopModeSwitchAndResizePreserveAudioConfig() {
+    let queue = DispatchQueue(label: "test.stream.audioPreserved")
+    let streamer = ScreenStreamer(
+      displayID: 100,
+      menuBarHeight: 24,
+      geometry: DisplaySize(width: 1180, height: 2556),
+      desktopMode: .singleApp,
+      maxBitrate: 20_000_000,
+      maxFrameRate: 60,
+      fitsContent: true,
+      fullChromaAllowed: true,
+      highDynamicRange: false,
+      audio: true,
+      queue: queue,
+      send: { _, _ in },
+      onQuality: { _ in },
+      backlog: { 0 },
+      baseSizeOverride: DisplaySize(width: 1180, height: 2556),
+      audioPathHint: { .lanDirect }
+    )
+    defer { streamer.stop() }
+
+    let applied = streamer.setAudioConfig(profile: .auto, bitrate: nil)
+    #expect(applied.profile == .pcmLossless)
+    #expect(applied.codec == .pcmInt16LE)
+    #expect(applied.bitrate == 1_536_000)
+    #expect(applied.generation == 1)
+
+    queue.sync {
+      streamer.setCaptureTarget(ScreenStreamer.CaptureTarget(
+        displayID: 200,
+        menuBarHeight: 0,
+        geometry: DisplaySize(width: 2560, height: 1440),
+        desktopMode: .fullDesktop
+      ))
+      streamer.displayResized(to: DisplaySize(width: 1920, height: 1080))
+      streamer.setCaptureTarget(ScreenStreamer.CaptureTarget(
+        displayID: 100,
+        menuBarHeight: 24,
+        geometry: DisplaySize(width: 1180, height: 2556),
+        desktopMode: .singleApp
+      ))
+    }
+
+    #expect(streamer.currentAudioConfig == applied)
+  }
 }

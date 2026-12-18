@@ -388,3 +388,19 @@ async fn stylus_input_events_cross_reliably_on_both_carriers() {
     connected.send(stylus.clone()).await.unwrap();
     assert_eq!(accepted.recv().await.unwrap(), stylus);
 }
+
+#[tokio::test]
+async fn try_send_audio_crosses_both_carriers_at_pcm_mtu_size() {
+    let pcm_framed = Frame::new(Channel::Audio, vec![0x5A; 984]).unwrap();
+
+    let (accepted_stream, mut connected_stream) = stream_pair(64 * 1024).await;
+    accepted_stream.try_send_audio(pcm_framed.clone()).unwrap();
+    assert_eq!(after_bottle(&mut connected_stream).await, pcm_framed);
+
+    let (_listener, accepted_quic, mut connected_quic) = quic_pair().await;
+    accepted_quic.try_send_audio(pcm_framed.clone()).unwrap();
+    assert_eq!(after_bottle(&mut connected_quic).await, pcm_framed);
+
+    let oversized = Frame::new(Channel::Audio, vec![0x5A; 1196]).unwrap();
+    assert!(matches!(accepted_quic.try_send_audio(oversized), Err(Error::DatagramTooLarge(_))));
+}

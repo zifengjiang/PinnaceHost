@@ -42,6 +42,15 @@ impl Queues {
         queue.send(frame).await.map_err(|_| Error::Closed)
     }
 
+    pub(super) fn try_send_audio(&self, frame: Frame) -> Result<(), Error> {
+        match self.audio.try_send(frame) {
+            Ok(()) => Ok(()),
+            // Drop excess stream-lane audio when TCP stalls so audio pacing never backs up or tears down the link.
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(Error::Closed),
+        }
+    }
+
     pub(super) fn pong(&self, pong: Frame) {
         self.pong.send_replace(Some(pong));
     }

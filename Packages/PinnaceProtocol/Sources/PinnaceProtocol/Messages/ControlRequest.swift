@@ -124,6 +124,9 @@ public enum ControlRequest: Codable, Hashable, Sendable {
   case subscribeCursorShape
   /// Switches the session between single-app virtual-stage mode and full macOS desktop mode, optionally specifying target pixel size.
   case setDesktopMode(mode: DesktopMode, display: DisplaySize?)
+  /// Selects the high-fidelity audio profile (`pcmLossless`, `opusHigh`, `opusStandard`, `auto`, or `legacyAACELD`)
+  /// and optional target bitrate override (`bps`) for Opus modes.
+  case setAudioConfig(profile: AudioProfile, bitrate: Int?)
 
   /// A message's key is its case's position, and a field's its position in the case, so new ones go at the end.
   private enum CodingKeys: Int, CodingKey {
@@ -136,7 +139,9 @@ public enum ControlRequest: Codable, Hashable, Sendable {
     case fileTransferStart, fileTransferFinish, fileTransferCancel, fetchHostFiles, requestHostFile, subscribeHostFiles
     case fetchHostFeatures
     case subscribeAuthPrompts, authPromptRespond, restartManagedService, subscribeCursorShape
-    case setDesktopMode
+    case setDesktopMode = 49
+    // Keys 50, 51 are reserved.
+    case setAudioConfig = 52
   }
   private enum RequestCodeCodingKeys: Int, CodingKey { case client }
   private enum PasskeyCommitCodingKeys: Int, CodingKey { case round, commitment }
@@ -171,6 +176,7 @@ public enum ControlRequest: Codable, Hashable, Sendable {
   private enum AuthPromptRespondCodingKeys: Int, CodingKey { case id, approved, password }
   private enum RestartManagedServiceCodingKeys: Int, CodingKey { case service }
   private enum SetDesktopModeCodingKeys: Int, CodingKey { case mode, display }
+  private enum SetAudioConfigCodingKeys: Int, CodingKey { case profile, bitrate }
 
   /// The phases this request may be sent in. A request outside them is a protocol violation.
   public var phases: Set<RelayPhase> {
@@ -188,7 +194,7 @@ public enum ControlRequest: Codable, Hashable, Sendable {
       .fileTransferStart, .fileTransferFinish, .fileTransferCancel, .fetchHostFiles, .requestHostFile, .subscribeHostFiles,
       .fetchHostFeatures,
       .subscribeAuthPrompts, .authPromptRespond, .restartManagedService, .subscribeCursorShape,
-      .setDesktopMode: [.session]
+      .setDesktopMode, .setAudioConfig: [.session]
     }
   }
 }

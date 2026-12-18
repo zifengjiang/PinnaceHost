@@ -274,6 +274,14 @@
       "direction" : "request"
     },
     {
+      "cbor" : "a11834a10004",
+      "direction" : "request"
+    },
+    {
+      "cbor" : "a11834a20002011a0002ee00",
+      "direction" : "request"
+    },
+    {
       "cbor" : "a109a300a20019049c011909fc01000200",
       "direction" : "response"
     },
@@ -411,6 +419,18 @@
     },
     {
       "cbor" : "a11831a2000001a20019049c011909fc",
+      "direction" : "response"
+    },
+    {
+      "cbor" : "a11834a100a8000101010219bb8003020405051a0017700006000701",
+      "direction" : "response"
+    },
+    {
+      "cbor" : "a11834a100a8000201020219bb800302040a051a0002ee00061901380702",
+      "direction" : "response"
+    },
+    {
+      "cbor" : "a1182ba1008111",
       "direction" : "response"
     }
   ],

@@ -63,7 +63,9 @@ public enum HostFeature: Int, Codable, Hashable, Sendable {
   /// Real-time macOS cursor shape sync (`subscribeCursorShape`, `cursorShape`).
   case cursorShape
   /// External-display full macOS desktop mode (`setDesktopMode`, `desktopMode`).
-  case fullDesktop
+  case fullDesktop = 16
+  /// High-fidelity lossless/Opus paced audio pipeline (`setAudioConfig`, `audioConfigApplied`, framed `AudioPacket`).
+  case highFidelityAudio = 17
 
   /// The v0.1.4 baseline features safe to send inside `ControlResponse.hello` to official 0.1.1/0.1.4 clients.
   public static let baselineV1: [HostFeature] = [
@@ -97,6 +99,7 @@ public enum HostFeature: Int, Codable, Hashable, Sendable {
     case .processRecovery: "processRecovery"
     case .cursorShape: "cursorShape"
     case .fullDesktop: "fullDesktop"
+    case .highFidelityAudio: "highFidelityAudio"
     case .launcher, .menuBar, .touchBar, .textInput, .unlock, .audio, .camera: nil
     }
   }
@@ -113,6 +116,7 @@ public enum HostFeature: Int, Codable, Hashable, Sendable {
     case "processRecovery": .processRecovery
     case "cursorShape": .cursorShape
     case "fullDesktop": .fullDesktop
+    case "highFidelityAudio": .highFidelityAudio
     default: nil
     }
   }
