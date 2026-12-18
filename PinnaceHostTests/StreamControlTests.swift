@@ -56,4 +56,53 @@ nonisolated struct StreamControlTests {
     #expect(abs(emitted[5].scale - 1.0) < 0.01)
     #expect(abs(emitted[6].scale - 0.25) < 0.01)
   }
+
+  @Test("setCaptureTarget updates desktopMode, displayID, menuBarHeight, and geometry cleanly")
+  func setCaptureTargetUpdatesModeAndGeometry() {
+    let queue = DispatchQueue(label: "test.stream.captureTarget")
+    let streamer = ScreenStreamer(
+      displayID: 100,
+      menuBarHeight: 24,
+      geometry: DisplaySize(width: 1180, height: 2556),
+      desktopMode: .singleApp,
+      maxBitrate: 20_000_000,
+      maxFrameRate: 60,
+      fitsContent: true,
+      fullChromaAllowed: true,
+      highDynamicRange: false,
+      audio: true,
+      queue: queue,
+      send: { _, _ in },
+      onQuality: { _ in },
+      backlog: { 0 },
+      baseSizeOverride: DisplaySize(width: 1180, height: 2556)
+    )
+
+    queue.sync {
+      #expect(streamer.currentTarget == ScreenStreamer.CaptureTarget(
+        displayID: 100,
+        menuBarHeight: 24,
+        geometry: DisplaySize(width: 1180, height: 2556),
+        desktopMode: .singleApp
+      ))
+
+      let fullTarget = ScreenStreamer.CaptureTarget(
+        displayID: 200,
+        menuBarHeight: 0,
+        geometry: DisplaySize(width: 2560, height: 1440),
+        desktopMode: .fullDesktop
+      )
+      streamer.setCaptureTarget(fullTarget)
+      #expect(streamer.currentTarget == fullTarget)
+
+      let restoredTarget = ScreenStreamer.CaptureTarget(
+        displayID: 100,
+        menuBarHeight: 24,
+        geometry: DisplaySize(width: 1180, height: 2556),
+        desktopMode: .singleApp
+      )
+      streamer.setCaptureTarget(restoredTarget)
+      #expect(streamer.currentTarget == restoredTarget)
+    }
+  }
 }

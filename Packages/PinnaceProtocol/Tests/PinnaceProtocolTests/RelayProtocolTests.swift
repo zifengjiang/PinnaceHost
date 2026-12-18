@@ -142,6 +142,8 @@ import Testing
     .authPromptRespond(id: "a1", approved: true, password: "pw"),
     .restartManagedService(service: .orca),
     .subscribeCursorShape,
+    .setDesktopMode(mode: .fullDesktop, display: DisplaySize(width: 3840, height: 2160)),
+    .setDesktopMode(mode: .singleApp, display: nil),
   ]
   for request in requests {
     #expect(try decoder.decode(ControlRequest.self, from: encoder.encode(request)) == request)
@@ -208,11 +210,14 @@ import Testing
     .fileTransferStart(file: FileTransferInfo(id: "host1", name: "b.txt", size: 10)),
     .hostFeatures(features: [.launcher, .dynamicStreamControl, .richClipboard, .fileTransfer, .windowSettled, .clipboard]),
     .hostFeatures(features: [.stylusPressure, .authApproval, .processRecovery, .cursorShape]),
+    .hostFeatures(features: [.fullDesktop]),
     .authPromptDetected(prompt: AuthPromptInfo(id: "a1", kind: .sudo, appName: "Terminal", bundleID: nil, reason: "sudo")),
     .authPromptDismissed(id: "a1"),
     .authPromptResult(id: "a1", ok: true, reason: nil),
     .managedServiceRestarted(service: .pinnaceHostSelf, ok: true, message: "restarting"),
     .cursorShape(shape: .pointingHand),
+    .desktopMode(mode: .fullDesktop, display: DisplaySize(width: 3840, height: 2160)),
+    .desktopMode(mode: .singleApp, display: DisplaySize(width: 1200, height: 2622)),
   ]
   for response in responses {
     #expect(try decoder.decode(ControlResponse.self, from: encoder.encode(response)) == response)
@@ -411,6 +416,7 @@ import Testing
   #expect(ControlRequest.authPromptRespond(id: "a1", approved: true, password: nil).phases == [.session])
   #expect(ControlRequest.restartManagedService(service: .orca).phases == [.session])
   #expect(ControlRequest.subscribeCursorShape.phases == [.session])
+  #expect(ControlRequest.setDesktopMode(mode: .fullDesktop, display: nil).phases == [.session])
 }
 
 @Test func videoPacketRoundTrip() throws {

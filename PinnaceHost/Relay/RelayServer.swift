@@ -17,6 +17,7 @@ final class RelayServer {
     var displayID: CGDirectDisplayID
     var menuBarHeight: Int
     var display: DisplaySize
+    var desktopMode: DesktopMode = .singleApp
     /// The display shows HDR, which a phone that shows HDR is then sent.
     var highDynamicRange: Bool
     var controller: Controller
@@ -183,6 +184,16 @@ final class RelayServer {
   /// Tells every stream, and every client, the display's new size.
   func displayResized(to geometry: DisplaySize) {
     sessions.values.forEach { $0.displayResized(to: geometry) }
+  }
+
+  /// Switches every active session's capture stream to a new target (display, mode, menuBarHeight, geometry).
+  func setCaptureTarget(_ target: ScreenStreamer.CaptureTarget) {
+    sessions.values.forEach { $0.setCaptureTarget(target) }
+  }
+
+  /// Announces an updated desktop mode and effective display geometry to sessions that understand extensions.
+  func broadcastDesktopMode(_ mode: DesktopMode, display: DisplaySize) {
+    sessions.values.forEach { $0.sendDesktopMode(mode, display: display) }
   }
 
   private func accept(_ incoming: Connection) {

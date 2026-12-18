@@ -228,6 +228,9 @@ private struct Vectors: Codable, Equatable {
       .restartManagedService(service: .orca),
       .restartManagedService(service: .pinnaceHostSelf),
       .subscribeCursorShape,
+      .setDesktopMode(mode: .fullDesktop, display: nil),
+      .setDesktopMode(mode: .fullDesktop, display: DisplaySize(width: 2560, height: 1440)),
+      .setDesktopMode(mode: .singleApp, display: nil),
     ]
     let responses: [ControlResponse] = [
       .sessionReady(display: DisplaySize(width: 1180, height: 2556), videoCodec: .hevc, audioCodec: .aacELD),
@@ -269,6 +272,10 @@ private struct Vectors: Codable, Equatable {
         .launcher, .dynamicStreamControl, .richClipboard, .fileTransfer, .windowSettled, .clipboard,
         .stylusPressure, .authApproval, .processRecovery, .cursorShape,
       ]),
+      .hostFeatures(features: [
+        .launcher, .dynamicStreamControl, .richClipboard, .fileTransfer, .windowSettled, .clipboard,
+        .stylusPressure, .authApproval, .processRecovery, .cursorShape, .fullDesktop,
+      ]),
       .authPromptDetected(prompt: AuthPromptInfo(
         id: "auth_1", kind: .touchID, appName: "SecurityAgent",
         bundleID: "com.apple.SecurityAgent", reason: "Install helper"
@@ -279,6 +286,8 @@ private struct Vectors: Codable, Equatable {
       .managedServiceRestarted(service: .orca, ok: true, message: "restarted"),
       .managedServiceRestarted(service: .pinnaceHostSelf, ok: false, message: nil),
       .cursorShape(shape: .iBeam),
+      .desktopMode(mode: .fullDesktop, display: DisplaySize(width: 2560, height: 1440)),
+      .desktopMode(mode: .singleApp, display: DisplaySize(width: 1180, height: 2556)),
     ]
     let messages = try requests.map { Message(direction: "request", cbor: hex(try CBOREncoder().encode($0))) }
       + responses.map { Message(direction: "response", cbor: hex(try CBOREncoder().encode($0))) }

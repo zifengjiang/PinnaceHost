@@ -63,6 +63,42 @@ public struct AppLauncher: Sendable {
     return try await place(window, of: app, processIdentifier: processIdentifier, in: room, step: step)
   }
 
+  /// Opens or activates the app at `path` in place without moving or resizing any windows (used in `.fullDesktop` mode).
+  @concurrent
+  public func launchWithoutPlacing(appAt path: String) async throws(LaunchError) {
+    let configuration = NSWorkspace.OpenConfiguration()
+    configuration.activates = true
+    do {
+      _ = try await NSWorkspace.shared.openApplication(at: URL(filePath: path), configuration: configuration)
+    } catch {
+      throw .openFailed(error.localizedDescription)
+    }
+  }
+
+  /// Raises and focuses window `id` of `processIdentifier` in place without moving or resizing it (used in `.fullDesktop` mode).
+  @concurrent
+  public func focusWithoutPlacing(window id: UInt32, of processIdentifier: pid_t) async throws(LaunchError) {
+    guard AXIsProcessTrusted() else { throw .notTrusted }
+    let app = AXUIElementCreateApplication(processIdentifier)
+    AXUIElementSetMessagingTimeout(app, 1)
+    let find = { app.windows.first { $0.windowID == id } }
+    let events = WindowServer.events(watching: [id], for: 2)
+    guard let current = app.answeringWindows else {
+      throw .notResponding(AXError.cannotComplete.rawValue)
+    }
+    if !current.contains(where: { $0.windowID == id }) {
+      app.set(kAXFrontmostAttribute, true as CFBoolean)
+    }
+    guard let window = await check(find, on: events) else {
+      throw missingWindow(id, of: app, processIdentifier: processIdentifier)
+    }
+    if window.value(kAXMinimizedAttribute) as? Bool == true {
+      window.set(kAXMinimizedAttribute, false as CFBoolean)
+    }
+    AXUIElementPerformAction(window, kAXRaiseAction as CFString)
+    app.set(kAXFrontmostAttribute, true as CFBoolean)
+  }
+
   /// Puts window `id` of `processIdentifier` filling the area `room` gives for it, like `open(appAt:in:)`.
   @concurrent
   public func show(

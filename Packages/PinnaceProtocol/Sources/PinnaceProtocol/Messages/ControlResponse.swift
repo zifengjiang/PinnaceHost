@@ -116,6 +116,8 @@ public enum ControlResponse: Codable, Hashable, Sendable {
   case managedServiceRestarted(service: ManagedServiceKind, ok: Bool, message: String?)
   /// Pushed to subscribed sessions when the host system cursor shape changes.
   case cursorShape(shape: CursorShape)
+  /// Confirms or announces the active desktop presentation mode and effective display pixel size.
+  case desktopMode(mode: DesktopMode, display: DisplaySize)
 
   /// A message's key is its case's position, and a field's its position in the case, so new ones go at the end.
   private enum CodingKeys: Int, CodingKey {
@@ -127,6 +129,7 @@ public enum ControlResponse: Codable, Hashable, Sendable {
     case clipboardImage, fileTransferAck, fileTransferProgress, fileTransferCompleted, fileTransferFailed
     case hostFiles, fileTransferStart, hostFeatures
     case authPromptDetected, authPromptDismissed, authPromptResult, managedServiceRestarted, cursorShape
+    case desktopMode
   }
   private enum HelloCodingKeys: Int, CodingKey { case host }
   private enum PasswordRequiredCodingKeys: Int, CodingKey { case user }
@@ -169,6 +172,7 @@ public enum ControlResponse: Codable, Hashable, Sendable {
   private enum AuthPromptResultCodingKeys: Int, CodingKey { case id, ok, reason }
   private enum ManagedServiceRestartedCodingKeys: Int, CodingKey { case service, ok, message }
   private enum CursorShapeCodingKeys: Int, CodingKey { case shape }
+  private enum DesktopModeCodingKeys: Int, CodingKey { case mode, display }
 }
 
 public enum AuthenticationFailure: Int, Codable, Hashable, Sendable {

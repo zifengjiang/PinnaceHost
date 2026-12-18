@@ -290,14 +290,15 @@ private let studio: [UInt8] = [0x66, 0x53, 0x74, 0x75, 0x64, 0x69, 0x6F]
   // Bottle extension probe/reply round-trips and ignores unknown future tokens.
   let ext: [HostFeature] = [
     .dynamicStreamControl, .richClipboard, .fileTransfer, .windowSettled, .clipboard,
-    .stylusPressure, .authApproval, .processRecovery, .cursorShape,
+    .stylusPressure, .authApproval, .processRecovery, .cursorShape, .fullDesktop,
   ]
   let bottle = HostFeature.encodeExtensionBottle(ext)
-  #expect(bottle == "veil-ext/1:dynamicStreamControl,richClipboard,fileTransfer,windowSettled,clipboard,stylusPressure,authApproval,processRecovery,cursorShape")
+  #expect(bottle == "veil-ext/1:dynamicStreamControl,richClipboard,fileTransfer,windowSettled,clipboard,stylusPressure,authApproval,processRecovery,cursorShape,fullDesktop")
   #expect(bottle.utf8.count <= 256)
   #expect(HostFeature.decodeExtensionBottle(bottle) == ext)
   #expect(HostFeature.decodeExtensionBottle("veil-ext/1:dynamicStreamControl,futureFeatureB") == [.dynamicStreamControl])
   #expect(HostFeature.decodeExtensionBottle(Relay.bottleText) == nil)
+  #expect(!HostFeature.baselineV1.contains(.fullDesktop))
 }
 
 @Test func batchBAuthRecoveryAndCursorVectors() throws {
@@ -367,4 +368,56 @@ private let studio: [UInt8] = [0x66, 0x53, 0x74, 0x75, 0x64, 0x69, 0x6F]
   #expect(try ControlResponse.decode(featBytes) == .hostFeatures(features: [
     .stylusPressure, .authApproval, .processRecovery, .cursorShape,
   ]))
+}
+
+@Test func fullDesktopModeVectors() throws {
+  #expect(HostFeature.fullDesktop.rawValue == 16)
+
+  // 49: setDesktopMode (without display)
+  let enterDefaultBytes = Data([0xA1, 0x18, 0x31, 0xA1, 0x00, 0x01])
+  let enterDefault = ControlRequest.setDesktopMode(mode: .fullDesktop, display: nil)
+  #expect(try CBOREncoder().encode(enterDefault) == enterDefaultBytes)
+  #expect(try ControlRequest.decode(enterDefaultBytes) == enterDefault)
+  #expect(enterDefault.phases == [.session])
+
+  let exitDefaultBytes = Data([0xA1, 0x18, 0x31, 0xA1, 0x00, 0x00])
+  let exitDefault = ControlRequest.setDesktopMode(mode: .singleApp, display: nil)
+  #expect(try CBOREncoder().encode(exitDefault) == exitDefaultBytes)
+  #expect(try ControlRequest.decode(exitDefaultBytes) == exitDefault)
+  #expect(exitDefault.phases == [.session])
+
+  // Rejects explicit null for optional display field (1: null).
+  #expect(throws: WireError.malformed(.control)) {
+    try ControlRequest.decode(Data([0xA1, 0x18, 0x31, 0xA2, 0x00, 0x01, 0x01, 0xF6]))
+  }
+
+  // 49: setDesktopMode with explicit DisplaySize(2560, 1440)
+  let enterSizedBytes = Data([
+    0xA1, 0x18, 0x31, 0xA2,
+    0x00, 0x01,
+    0x01, 0xA2, 0x00, 0x19, 0x0A, 0x00, 0x01, 0x19, 0x05, 0xA0,
+  ])
+  let enterSized = ControlRequest.setDesktopMode(
+    mode: .fullDesktop,
+    display: DisplaySize(width: 2560, height: 1440)
+  )
+  #expect(try CBOREncoder().encode(enterSized) == enterSizedBytes)
+  #expect(try ControlRequest.decode(enterSizedBytes) == enterSized)
+
+  // 49: desktopMode response
+  let respFullBytes = Data([
+    0xA1, 0x18, 0x31, 0xA2,
+    0x00, 0x01,
+    0x01, 0xA2, 0x00, 0x19, 0x0A, 0x00, 0x01, 0x19, 0x05, 0xA0,
+  ])
+  let respFull = ControlResponse.desktopMode(
+    mode: .fullDesktop,
+    display: DisplaySize(width: 2560, height: 1440)
+  )
+  #expect(try CBOREncoder().encode(respFull) == respFullBytes)
+  #expect(try ControlResponse.decode(respFullBytes) == respFull)
+
+  let featBytes = Data([0xA1, 0x18, 0x2B, 0xA1, 0x00, 0x81, 0x10])
+  #expect(try CBOREncoder().encode(ControlResponse.hostFeatures(features: [.fullDesktop])) == featBytes)
+  #expect(try ControlResponse.decode(featBytes) == .hostFeatures(features: [.fullDesktop]))
 }

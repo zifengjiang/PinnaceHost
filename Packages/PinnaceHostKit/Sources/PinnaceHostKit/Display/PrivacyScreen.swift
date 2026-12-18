@@ -11,7 +11,7 @@ import SwiftUI
 /// about, and clears again when it next moves.
 @MainActor
 public final class PrivacyScreen {
-  private var windows: [CGDirectDisplayID: NSWindow] = [:]
+  private var windows: [CGDirectDisplayID: (window: NSWindow, passThrough: Bool)] = [:]
 
   public init() {
     let connection = CGSDefaultConnection()
@@ -21,34 +21,56 @@ public final class PrivacyScreen {
 
   /// Covers every display but `kept`, and follows displays that came, went or changed size since the last call.
   public func cover(keeping kept: Set<CGDirectDisplayID>) {
+    cover(keeping: kept, passThrough: [])
+  }
+
+  /// Covers every display not in `kept`. Displays in `passThrough` receive a mouse-transparent, unshared black
+  /// shield (`sharingType = .none`, `ignoresMouseEvents = true`, no pointer-hiding tracking view) so physical screens
+  /// stay dark during `.fullDesktop` mirroring/capture without blocking pointer events or cursor-shape tracking.
+  public func cover(keeping kept: Set<CGDirectDisplayID>, passThrough: Set<CGDirectDisplayID>) {
     let screens = Dictionary(
       NSScreen.screens.compactMap { screen in
         screen.displayID.map { ($0, screen) }
       }.filter { !kept.contains($0.0) },
       uniquingKeysWith: { first, _ in first }
     )
+    var droppedBlockingCover = false
     windows.filter { screens[$0.key] == nil }.forEach {
-      $0.value.orderOut(nil)
+      $0.value.window.orderOut(nil)
+      if !$0.value.passThrough { droppedBlockingCover = true }
       windows[$0.key] = nil
     }
     screens.forEach { id, screen in
-      let window = windows[id] ?? Self.window()
+      let wantsPassThrough = passThrough.contains(id)
+      let window: NSWindow
+      if let existing = windows[id], existing.passThrough == wantsPassThrough {
+        window = existing.window
+      } else {
+        if let existing = windows[id] {
+          existing.window.orderOut(nil)
+          if !existing.passThrough { droppedBlockingCover = true }
+        }
+        window = Self.window(passThrough: wantsPassThrough)
+      }
       // Display changes come with every resize of the phone's display, and redrawing a cover that is already right flickers.
       if window.frame != screen.frame { window.setFrame(screen.frame, display: true) }
       if !window.isVisible { window.orderFrontRegardless() }
-      windows[id] = window
+      windows[id] = (window, wantsPassThrough)
+    }
+    if droppedBlockingCover {
+      NSCursor.arrow.set()
     }
   }
 
   public func uncover() {
     guard !windows.isEmpty else { return }
-    windows.values.forEach { $0.orderOut(nil) }
+    windows.values.forEach { $0.window.orderOut(nil) }
     windows.removeAll()
     // Where no app sets the pointer, as over the desktop, it would stay clear until something did.
     NSCursor.arrow.set()
   }
 
-  private static func window() -> NSWindow {
+  private static func window(passThrough: Bool) -> NSWindow {
     let window = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
     window.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
     window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
@@ -56,7 +78,10 @@ public final class PrivacyScreen {
     window.isOpaque = true
     window.isReleasedWhenClosed = false
     window.animationBehavior = .none
-    window.contentView = ClearPointerView(content: NSHostingView(rootView: Cover()))
+    window.sharingType = .none
+    window.ignoresMouseEvents = passThrough
+    let hostView = NSHostingView(rootView: Cover())
+    window.contentView = passThrough ? hostView : ClearPointerView(content: hostView)
     return window
   }
 }

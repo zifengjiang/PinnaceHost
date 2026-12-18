@@ -96,6 +96,9 @@ nonisolated final class RelaySession: @unchecked Sendable {
   private var extensionProbeReceived = false
   /// Set once `ControlResponse.hostFeatures` has been sent to this connection.
   private var sentHostFeatures = false
+  /// True only once the client identifies extension awareness via `"veil-ext/1"` bottle probe,
+  /// `fetchHostFeatures`, or `setDesktopMode`. Official v0.1.1/v0.1.4 clients stay `false`.
+  private var supportsDesktopModeResponses = false
 
   /// Outbound frames waiting for the connection. One is handed over at a time, the most urgent first.
   private var outbox: [(frame: Frame, kind: Kind)] = []
@@ -190,6 +193,22 @@ nonisolated final class RelaySession: @unchecked Sendable {
     }
   }
 
+  func setCaptureTarget(_ target: ScreenStreamer.CaptureTarget) {
+    queue.async { [self] in
+      streamer?.setCaptureTarget(target)
+    }
+  }
+
+  func sendDesktopMode(_ mode: DesktopMode, display: DisplaySize) {
+    queue.async { [self] in
+      guard sessionReady else { return }
+      sendControl(.display(display))
+      if supportsDesktopModeResponses {
+        sendControl(.desktopMode(mode: mode, display: display))
+      }
+    }
+  }
+
   /// Ends a pairing still going in this connection, since its window closed: by itself, at the Mac, or because another
   /// phone paired. A phone whose password is being checked already finishes, and one on the iCloud account needs no
   /// window.
@@ -248,6 +267,7 @@ nonisolated final class RelaySession: @unchecked Sendable {
          let text = String(validating: frame.payload, as: UTF8.self),
          text == Relay.extensionProbeText {
         extensionProbeReceived = true
+        supportsDesktopModeResponses = true
         if !sessionReady {
           let replyText = HostFeature.encodeExtensionBottle(extendedFeatures)
           enqueue(Frame(channel: .bottle, payload: Data(replyText.utf8)), kind: .control)
@@ -371,8 +391,13 @@ nonisolated final class RelaySession: @unchecked Sendable {
     case .setScale(let scale):
       streamer?.setScale(scale)
     case .fetchHostFeatures:
+      supportsDesktopModeResponses = true
       sentHostFeatures = true
       sendControl(.hostFeatures(features: HostFeature.baselineV1 + extendedFeatures))
+    case .setDesktopMode:
+      supportsDesktopModeResponses = true
+      let reply = Reply(control: { [weak self] in self?.send($0) }, blob: { [weak self] in self?.send($0) })
+      Task { [onControl] in await onControl(request, reply) }
     case .setClipboardImage, .fileTransferStart, .fileTransferFinish, .fileTransferCancel:
       onTransferControl(request)
     case .text(let text):
@@ -611,10 +636,14 @@ nonisolated final class RelaySession: @unchecked Sendable {
       sentHostFeatures = true
       sendControl(.hostFeatures(features: HostFeature.baselineV1 + extendedFeatures))
     }
+    if supportsDesktopModeResponses && start.desktopMode == .fullDesktop {
+      sendControl(.desktopMode(mode: start.desktopMode, display: start.display))
+    }
     let streamer = ScreenStreamer(
       displayID: start.displayID,
       menuBarHeight: start.menuBarHeight,
       geometry: start.display,
+      desktopMode: start.desktopMode,
       maxBitrate: options.maxBitrate,
       maxFrameRate: options.maxFPS ?? 60,
       fitsContent: options.fitsContent,

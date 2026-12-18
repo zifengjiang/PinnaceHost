@@ -142,6 +142,11 @@ pub enum Request {
         service: ManagedServiceKind,
     },
     SubscribeCursorShape {},
+    SetDesktopMode {
+        mode: DesktopMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display: Option<DisplaySize>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -312,6 +317,10 @@ pub enum Response {
     CursorShape {
         shape: CursorShape,
     },
+    DesktopMode {
+        mode: DesktopMode,
+        display: DisplaySize,
+    },
 }
 
 impl Request {
@@ -436,6 +445,13 @@ pub enum Feature {
     AuthApproval,
     ProcessRecovery,
     CursorShape,
+    FullDesktop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DesktopMode {
+    SingleApp,
+    FullDesktop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -846,6 +862,12 @@ mod tests {
             Request::RestartManagedService { service: ManagedServiceKind::Orca },
             Request::RestartManagedService { service: ManagedServiceKind::PinnaceHostSelf },
             Request::SubscribeCursorShape {},
+            Request::SetDesktopMode { mode: DesktopMode::FullDesktop, display: None },
+            Request::SetDesktopMode {
+                mode: DesktopMode::FullDesktop,
+                display: Some(DisplaySize { width: 2560, height: 1440 }),
+            },
+            Request::SetDesktopMode { mode: DesktopMode::SingleApp, display: None },
         ]
     }
 
@@ -1025,6 +1047,7 @@ mod tests {
                     Feature::AuthApproval,
                     Feature::ProcessRecovery,
                     Feature::CursorShape,
+                    Feature::FullDesktop,
                 ],
             },
             Response::AuthPromptDetected {
@@ -1050,6 +1073,14 @@ mod tests {
                 message: None,
             },
             Response::CursorShape { shape: CursorShape::IBeam },
+            Response::DesktopMode {
+                mode: DesktopMode::FullDesktop,
+                display: DisplaySize { width: 2560, height: 1440 },
+            },
+            Response::DesktopMode {
+                mode: DesktopMode::SingleApp,
+                display: DisplaySize { width: 1180, height: 2556 },
+            },
         ]
     }
 

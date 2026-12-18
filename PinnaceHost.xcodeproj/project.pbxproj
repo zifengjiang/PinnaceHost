@@ -57,6 +57,7 @@
 				Session/AuthPromptMonitor.swift,
 				Session/ClipboardSync.swift,
 				Session/CursorShapeMonitor.swift,
+				Session/DesktopModeController.swift,
 				Session/FileTransferManager.swift,
 				Session/ManagedServiceController.swift,
 				Session/WindowSettler.swift,

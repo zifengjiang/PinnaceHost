@@ -49,15 +49,22 @@ final class StagePointer {
     injector.move(to: point, pressed: 0)
   }
 
-  func scroll(x: Double, y: Double, dx: Double, dy: Double, phase: ScrollGesturePhase, on stage: VirtualDisplay) {
-    let area = stage.area
+  func scroll(
+    x: Double,
+    y: Double,
+    dx: Double,
+    dy: Double,
+    phase: ScrollGesturePhase,
+    in area: CGRect,
+    currentArea: @escaping @MainActor () -> CGRect?
+  ) {
     let at = location(x, y, in: area)
     let delta = CGVector(dx: dx * area.width, dy: dy * area.height)
     switch phase {
     case .momentumBegan:
       stopGlide(at: at)
       injector.scroll(at: at, by: .zero, phase: .momentumBegan)
-      glide = Task { [weak stage] in await runGlide(x: x, y: y, in: area, on: stage, velocity: delta) }
+      glide = Task { await runGlide(x: x, y: y, in: area, currentArea: currentArea, velocity: delta) }
     case .momentumEnded:
       stopGlide(at: at)
     case .began, .changed, .ended, .momentum:
@@ -78,7 +85,13 @@ final class StagePointer {
 
   /// Glides a flick on from `velocity`, in points per second, as a trackpad's driver does: here rather than on the phone,
   /// so the network's jitter doesn't make it stutter.
-  private func runGlide(x: Double, y: Double, in area: CGRect, on stage: VirtualDisplay?, velocity: CGVector) async {
+  private func runGlide(
+    x: Double,
+    y: Double,
+    in area: CGRect,
+    currentArea: @MainActor () -> CGRect?,
+    velocity: CGVector
+  ) async {
     let at = location(x, y, in: area)
     var velocity = velocity
     var last = ContinuousClock.now
@@ -92,11 +105,11 @@ final class StagePointer {
       // UIScrollView's normal deceleration, which the phone also follows: 0.998 of the velocity is kept every millisecond.
       let decay = pow(0.998, elapsed * 1000)
       velocity = CGVector(dx: velocity.dx * decay, dy: velocity.dy * decay)
-      guard stage?.area == area, hypot(velocity.dx, velocity.dy) > 20 else { break }
+      guard currentArea() == area, hypot(velocity.dx, velocity.dy) > 20 else { break }
       injector.scroll(at: at, by: CGVector(dx: velocity.dx * elapsed, dy: velocity.dy * elapsed), phase: .momentum)
     }
     glide = nil
-    if let current = stage?.area {
+    if let current = currentArea() {
       injector.scroll(at: location(x, y, in: current), by: .zero, phase: .momentumEnded)
     }
   }

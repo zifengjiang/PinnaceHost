@@ -21,6 +21,25 @@ private let log = Logger.host("ScreenStreamer")
 /// is 10-bit Display P3 with HLG throughout, from ScreenCaptureKit's canonical HDR capture. Everything runs on `queue`,
 /// the session's own, which callers must be on too.
 public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+  public struct CaptureTarget: Equatable, Sendable {
+    public var displayID: CGDirectDisplayID
+    public var menuBarHeight: Int
+    public var geometry: DisplaySize
+    public var desktopMode: DesktopMode
+
+    public init(
+      displayID: CGDirectDisplayID,
+      menuBarHeight: Int,
+      geometry: DisplaySize,
+      desktopMode: DesktopMode
+    ) {
+      self.displayID = displayID
+      self.menuBarHeight = menuBarHeight
+      self.geometry = geometry
+      self.desktopMode = desktopMode
+    }
+  }
+
   private static let minimumBitrate = 400_000
   private static let startBitrate = 20_000_000
   private static let fastStartBitrate = 40_000_000
@@ -29,16 +48,22 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     min(maxBitrate, maxBitrate >= 60_000_000 ? fastStartBitrate : startBitrate)
   }
 
-  private let displayID: CGDirectDisplayID
-  /// The menu bar at the display's top, which the stream leaves out; see `VirtualDisplay.menuBarHeight`. The strip at
-  /// the bottom is left out too, see `VirtualDisplay.dockStrip`.
-  private let menuBarHeight: Int
+  private var displayID: CGDirectDisplayID
+  /// The menu bar at the display's top, which `.singleApp` leaves out; see `VirtualDisplay.menuBarHeight`. The strip
+  /// at the bottom is left out too in `.singleApp`, see `VirtualDisplay.dockStrip`. Ignored in `.fullDesktop`.
+  private var menuBarHeight: Int
+  private var desktopMode: DesktopMode
   private let queue: DispatchQueue
   private let send: (RelayChannel, Data) -> Void
   private let onQuality: (StreamQuality) -> Void
   /// Video bytes the session has yet to hand to the network.
   private let backlog: () -> Int
   private var stream: SCStream?
+  /// Whether `start()` succeeded in starting audio & capture loop.
+  private var hasStarted = false
+  /// Monotonic capture target generation to discard stale async capture restarts.
+  private var captureGeneration: UInt64 = 0
+  private var recoveryAttempts = 0
   /// `stop()` was called, maybe before the capture had started.
   private var isStopped = false
   private var geometry: DisplaySize
@@ -124,6 +149,7 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     displayID: CGDirectDisplayID,
     menuBarHeight: Int,
     geometry: DisplaySize,
+    desktopMode: DesktopMode = .singleApp,
     maxBitrate: Int,
     maxFrameRate: Int,
     fitsContent: Bool,
@@ -138,6 +164,7 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
   ) {
     self.displayID = displayID
     self.menuBarHeight = menuBarHeight
+    self.desktopMode = desktopMode
     self.geometry = geometry
     self.maxBitrate = maxBitrate
     self.maxFrameRate = min(max(maxFrameRate, 1), 60)
@@ -160,27 +187,29 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
 
   /// Starts capturing. A display just made takes a moment to be shareable, so this waits up to two seconds for it.
   public func start() async throws {
-    var shared: (content: SCShareableContent, display: SCDisplay)?
-    for _ in 0..<20 where shared == nil {
-      let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-      shared = content.displays.first { $0.displayID == displayID }.map { (content, $0) }
-      if shared == nil { try await Task.sleep(for: .milliseconds(100)) }
+    let snapshot = await withCheckedContinuation { (continuation: CheckedContinuation<(
+      gen: UInt64, displayID: CGDirectDisplayID, desktopMode: DesktopMode, config: SCStreamConfiguration, stopped: Bool,
+      requestedSize: DisplaySize, baseSize: DisplaySize
+    ), Never>) in
+      queue.async { [self] in
+        let base = captureBaseSize()
+        continuation.resume(returning: (
+          captureGeneration, displayID, desktopMode, configuration(), isStopped, geometry,
+          DisplaySize(width: base.width, height: base.height)
+        ))
+      }
     }
-    guard let shared else { throw StreamerError.displayNotShareable }
-    // The wallpaper's apps are left out, so windows sit on black, which the video carries for almost nothing. Leaving out apps rather
-    // than windows covers the wallpaper windows a display change makes anew, and keeps the capture a full display's:
-    // a capture of chosen windows would put a "being viewed" badge in place of every window's buttons.
-    let wallpaper = shared.content.applications.filter {
-      ["com.apple.WindowManager", "com.apple.wallpaper.agent"].contains($0.bundleIdentifier)
-    }
+    guard !snapshot.stopped else { return }
+
+    let shared = try await shareableDisplay(for: snapshot.displayID, desktopMode: snapshot.desktopMode)
     // Made before the capture, so a tap that fails stops the start, and one that is freed with the start unmutes the Mac.
     let tap = SystemAudioTap(queue: queue) { [weak self] buffer in
       guard let self, self.sendsAudio else { return }
       self.audio?.encode(buffer).forEach { self.send(.audio, $0) }
     }
     try tap.start()
-    let filter = SCContentFilter(display: shared.display, excludingApplications: wallpaper, exceptingWindows: [])
-    let stream = SCStream(filter: filter, configuration: configuration(), delegate: self)
+    let filter = Self.makeContentFilter(display: shared.display, in: shared.content, desktopMode: snapshot.desktopMode)
+    let stream = SCStream(filter: filter, configuration: snapshot.config, delegate: self)
     try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
     try await stream.startCapture()
     queue.async { [self] in
@@ -189,8 +218,7 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
         tap.stop()
         return stream.stopCapture { _ in }
       }
-      self.stream = stream
-      if needsReconfigure { reconfigure() }
+      hasStarted = true
       systemAudio = tap
       audio = AudioEncoder()
       onQuality(quality)
@@ -199,13 +227,20 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
       timer.setEventHandler { [weak self] in self?.tick() }
       self.timer = timer
       wake()
+      if captureGeneration != snapshot.gen {
+        stream.stopCapture { _ in }
+        restartStream()
+        return
+      }
+      self.stream = stream
+      if needsReconfigure { reconfigure() }
     }
-    let base = captureBaseSize()
-    log.info("Capturing display \(self.displayID) at \(base.width)x\(base.height) (requested \(self.geometry.width)x\(self.geometry.height))")
+    log.info("Capturing display \(snapshot.displayID) at \(snapshot.baseSize.width)x\(snapshot.baseSize.height) (requested \(snapshot.requestedSize.width)x\(snapshot.requestedSize.height), mode \(String(describing: snapshot.desktopMode)))")
   }
 
   public func stop() {
     isStopped = true
+    captureGeneration &+= 1
     // A suspended source can't be let go of.
     wake()
     timer?.cancel()
@@ -218,9 +253,44 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     encoder = nil
   }
 
+  /// Switches the capture target (display ID, desktop mode, menu bar crop, and/or geometry) mid-session without
+  /// tearing down the session's audio tap or video packet sequence.
+  public func setCaptureTarget(_ target: CaptureTarget) {
+    guard !isStopped else { return }
+    let sameFilterTarget = target.displayID == displayID
+      && target.desktopMode == desktopMode
+      && target.menuBarHeight == menuBarHeight
+    if sameFilterTarget {
+      if target.geometry != geometry {
+        displayResized(to: target.geometry)
+      } else {
+        requestKeyframe()
+      }
+      return
+    }
+    displayID = target.displayID
+    menuBarHeight = target.menuBarHeight
+    geometry = target.geometry
+    desktopMode = target.desktopMode
+    pending = nil
+    last = nil
+    needsKeyframe = true
+    let previous = quality
+    let updated = ladder(for: quality.bitrate)
+    ladderScale = updated.tierScale
+    quality = updated.quality
+    lastReshape = .now
+    if quality != previous { onQuality(quality) }
+    captureGeneration &+= 1
+    recoveryAttempts = 0
+    guard hasStarted else { return }
+    restartStream()
+  }
+
   /// Follows the display to its new size.
   public func displayResized(to geometry: DisplaySize) {
     self.geometry = geometry
+    needsKeyframe = true
     reshapeDisplay()
   }
 
@@ -360,6 +430,7 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
   // MARK: SCStreamOutput
 
   public func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
+    guard !isStopped, stream === self.stream else { return }
     switch type {
     case .screen:
       let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
@@ -367,6 +438,7 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
       // Frames that only say nothing changed carry no picture.
       guard attachments?.first?[.status] as? Int == SCFrameStatus.complete.rawValue, let frame = sample.imageBuffer
       else { return }
+      recoveryAttempts = 0
       if pending != nil { second.skipped[held, default: 0] += 1 }
       pending = frame
       encodePending()
@@ -378,6 +450,13 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
 
   public func stream(_ stream: SCStream, didStopWithError error: any Error) {
     log.error("Capture stopped: \(error.localizedDescription, privacy: .public)")
+    guard !isStopped, stream === self.stream, recoveryAttempts < 3 else { return }
+    recoveryAttempts += 1
+    let gen = captureGeneration
+    queue.asyncAfter(deadline: .now() + .milliseconds(200)) { [weak self] in
+      guard let self, !self.isStopped, self.captureGeneration == gen else { return }
+      self.restartStream()
+    }
   }
 
   // MARK: Encoding
@@ -574,7 +653,106 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     [NSNumber(value: bitrate * 5 / 2 / 8), NSNumber(value: 1.0)] as CFArray
   }
 
-  /// Native usable pixel size of the virtual display, capped at `geometry`: 1:1 with `geometry` on 2x HiDPI displays,
+  public var currentTarget: CaptureTarget {
+    CaptureTarget(displayID: displayID, menuBarHeight: menuBarHeight, geometry: geometry, desktopMode: desktopMode)
+  }
+
+  /// Computes `SCStreamConfiguration.sourceRect` in display points for the given mode.
+  public static func sourceRect(for displaySize: CGSize, menuBarHeight: Int, desktopMode: DesktopMode) -> CGRect {
+    switch desktopMode {
+    case .fullDesktop:
+      return CGRect(x: 0, y: 0, width: max(2, displaySize.width), height: max(2, displaySize.height))
+    case .singleApp:
+      let menuBar = CGFloat(menuBarHeight)
+      return CGRect(
+        x: 0,
+        y: menuBar,
+        width: max(2, displaySize.width),
+        height: max(2, displaySize.height - menuBar - CGFloat(VirtualDisplay.dockStrip))
+      )
+    }
+  }
+
+  private func shareableDisplay(
+    for targetDisplayID: CGDirectDisplayID,
+    desktopMode: DesktopMode
+  ) async throws -> (content: SCShareableContent, display: SCDisplay) {
+    var shared: (content: SCShareableContent, display: SCDisplay)?
+    let onScreenOnly = desktopMode == .singleApp
+    for _ in 0..<20 where shared == nil {
+      let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: onScreenOnly)
+      shared = content.displays.first { $0.displayID == targetDisplayID }.map { (content, $0) }
+      if shared == nil { try await Task.sleep(for: .milliseconds(100)) }
+    }
+    guard let shared else { throw StreamerError.displayNotShareable }
+    return shared
+  }
+
+  private static func makeContentFilter(
+    display: SCDisplay,
+    in content: SCShareableContent,
+    desktopMode: DesktopMode
+  ) -> SCContentFilter {
+    switch desktopMode {
+    case .singleApp:
+      // The wallpaper's apps are left out, so windows sit on black, which the video carries for almost nothing. Leaving out apps rather
+      // than windows covers the wallpaper windows a display change makes anew, and keeps the capture a full display's:
+      // a capture of chosen windows would put a "being viewed" badge in place of every window's buttons.
+      let wallpaper = content.applications.filter {
+        ["com.apple.WindowManager", "com.apple.wallpaper.agent"].contains($0.bundleIdentifier)
+      }
+      return SCContentFilter(display: display, excludingApplications: wallpaper, exceptingWindows: [])
+    case .fullDesktop:
+      // Full Desktop mode preserves wallpaper, menu bar, Dock, and all windows while excluding PinnaceHost's own windows
+      // (the pass-through PrivacyScreen cover) so physical screens stay dark without blacking out the captured stream.
+      let selfPID = ProcessInfo.processInfo.processIdentifier
+      let selfApps = content.applications.filter { $0.processID == selfPID }
+      if !selfApps.isEmpty {
+        return SCContentFilter(display: display, excludingApplications: selfApps, exceptingWindows: [])
+      }
+      let selfWindows = content.windows.filter { $0.owningApplication?.processID == selfPID }
+      return SCContentFilter(display: display, excludingWindows: selfWindows)
+    }
+  }
+
+  private func restartStream() {
+    let oldStream = stream
+    stream = nil
+    oldStream?.stopCapture { _ in }
+    needsReconfigure = false
+    let targetDisplayID = displayID
+    let targetMode = desktopMode
+    let gen = captureGeneration
+    let config = configuration()
+    let requestedSize = geometry
+    let base = captureBaseSize()
+
+    Task { [weak self] in
+      guard let self else { return }
+      do {
+        let shared = try await shareableDisplay(for: targetDisplayID, desktopMode: targetMode)
+        let filter = Self.makeContentFilter(display: shared.display, in: shared.content, desktopMode: targetMode)
+        let newStream = SCStream(filter: filter, configuration: config, delegate: self)
+        try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+        try await newStream.startCapture()
+        queue.async { [self] in
+          guard !isStopped, captureGeneration == gen else {
+            newStream.stopCapture { _ in }
+            return
+          }
+          self.stream = newStream
+          needsKeyframe = true
+          if needsReconfigure { reconfigure() }
+          wake()
+        }
+        log.info("Switched capture to display \(targetDisplayID) at \(base.width)x\(base.height) (requested \(requestedSize.width)x\(requestedSize.height), mode \(String(describing: targetMode)))")
+      } catch {
+        log.error("Failed to switch capture target to display \(targetDisplayID): \(error.localizedDescription, privacy: .public)")
+      }
+    }
+  }
+
+  /// Native usable pixel size of the capture display, capped at `geometry`: 1:1 with `geometry` on 2x HiDPI displays,
   /// and 1:1 with the display's native 1x pixels on non-HiDPI VMs so `ScreenCaptureKit` never blurs via 2x bilinear
   /// upscaling before encoding.
   private func captureBaseSize() -> (width: Int, height: Int, sourceRect: CGRect) {
@@ -584,16 +762,18 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
       return (width: width, height: height, sourceRect: CGRect(x: 0, y: 0, width: width, height: height))
     }
     let points = CGDisplayBounds(displayID).size
-    let menuBar = CGFloat(menuBarHeight)
-    let sourceRect = CGRect(
-      x: 0,
-      y: menuBar,
-      width: max(2, points.width),
-      height: max(2, points.height - menuBar - CGFloat(VirtualDisplay.dockStrip))
-    )
-    let ppp = CGDisplayCopyDisplayMode(displayID).map { max(1, $0.pixelWidth / max($0.width, 1)) } ?? 2
-    let nativeWidth = Int(sourceRect.width.rounded()) * ppp
-    let nativeHeight = Int(sourceRect.height.rounded()) * ppp
+    let sourceRect = Self.sourceRect(for: points, menuBarHeight: menuBarHeight, desktopMode: desktopMode)
+    let mode = CGDisplayCopyDisplayMode(displayID)
+    let nativeWidth: Int
+    let nativeHeight: Int
+    if desktopMode == .fullDesktop, let mode, mode.pixelWidth > 0, mode.pixelHeight > 0 {
+      nativeWidth = mode.pixelWidth
+      nativeHeight = mode.pixelHeight
+    } else {
+      let ppp = mode.map { max(1, $0.pixelWidth / max($0.width, 1)) } ?? 2
+      nativeWidth = Int(sourceRect.width.rounded()) * ppp
+      nativeHeight = Int(sourceRect.height.rounded()) * ppp
+    }
     return (
       width: max(2, min(geometry.width, nativeWidth)),
       height: max(2, min(geometry.height, nativeHeight)),

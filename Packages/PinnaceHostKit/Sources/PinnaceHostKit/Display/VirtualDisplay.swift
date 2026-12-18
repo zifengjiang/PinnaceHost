@@ -24,9 +24,25 @@ public final class VirtualDisplay {
   /// Points at the bottom of the display that no window and no pointer uses and the stream leaves out. The Dock comes
   /// up on a display when the pointer reaches its bottom edge, which the pointer then can't.
   public nonisolated static let dockStrip = 32
-  /// The menu bar's height in points when macOS puts one on the display, 0 when it doesn't. The display is that much
-  /// taller, and its top is left out of `area` and of the stream.
+  /// The menu bar's height in points when macOS puts one on the display, 0 when it doesn't (and 0 in `.fullDesktop`).
   public private(set) var menuBarHeight = 0
+  private var savedSingleAppMenuBarHeight = 0
+  public private(set) var desktopMode: DesktopMode = .singleApp
+
+  public struct FullDesktopModeSpec: Equatable, Sendable {
+    public var pointWidth: Int
+    public var pointHeight: Int
+    public var pixelsPerPoint: Int
+    public var pixelSize: DisplaySize {
+      DisplaySize(width: pointWidth * pixelsPerPoint, height: pointHeight * pixelsPerPoint)
+    }
+
+    public init(pointWidth: Int, pointHeight: Int, pixelsPerPoint: Int) {
+      self.pointWidth = pointWidth
+      self.pointHeight = pointHeight
+      self.pixelsPerPoint = pixelsPerPoint
+    }
+  }
 
   public var id: CGDirectDisplayID { display.displayID }
 
@@ -64,22 +80,27 @@ public final class VirtualDisplay {
     let probeWidth = max(1, initial.width - 1)
     await apply(width: probeWidth, height: initial.height + Self.dockStrip)
     menuBarHeight = measureMenuBar()
+    savedSingleAppMenuBarHeight = menuBarHeight
     // Virtual machines that ignore `hiDPI = 1` outright already settle at `probeWidth` 1x here, avoiding an extra pass.
     if let mode = CGDisplayCopyDisplayMode(id), mode.width == probeWidth, mode.pixelWidth == mode.width {
       log.notice("Display \(self.id) has no HiDPI mode; using 1x mode with 1.25x point density")
+      supportsHiDPI = false
       pixelsPerPoint = 1
     }
     await resize(to: geometry)
     // Other Macs without HiDPI give a 1x mode at twice the points on the second apply; switch them to 1.25x density too.
     if pixelsPerPoint == 2, let mode = CGDisplayCopyDisplayMode(id), mode.pixelWidth == mode.width {
       log.notice("Display \(self.id) has no HiDPI mode; using 1x mode with 1.25x point density")
+      supportsHiDPI = false
       pixelsPerPoint = 1
       await resize(to: geometry)
     }
   }
 
-  /// Two when macOS gives the display its HiDPI mode, one when it doesn't (where logical points are boosted 1.25x so
-  /// apps rasterize ~56% more real pixels per glyph while capturing 1:1 native pixels).
+  /// Whether macOS supports 2x HiDPI on this virtual display (false on some VMs).
+  private var supportsHiDPI = true
+  /// Two when macOS gives the display its HiDPI mode, one when it doesn't (where logical points are boosted 1.25x in
+  /// `.singleApp` so apps rasterize ~56% more real pixels per glyph, or 1:1 native points in 1080p `.fullDesktop`).
   private var pixelsPerPoint = 2
 
   /// How many displays ColorSync keeps registered that aren't connected. Each one slows every app coming forward after
@@ -142,13 +163,85 @@ public final class VirtualDisplay {
     )
   }
 
+  /// Full bounds of the display in global coordinates, top-left origin.
+  public var fullBounds: CGRect {
+    CGDisplayBounds(id)
+  }
+
+  /// Active interaction bounds for pointer/text mapping (`fullBounds` in `.fullDesktop`, window `area` in `.singleApp`).
+  public var interactionArea: CGRect {
+    desktopMode == .fullDesktop ? fullBounds : area
+  }
+
+  /// Computes point geometry and HiDPI scale for a requested external display pixel size in `.fullDesktop` mode.
+  public nonisolated static func fullDesktopModeSpec(
+    for geometry: DisplaySize,
+    supportsHiDPI: Bool
+  ) -> FullDesktopModeSpec {
+    let rawW = Double(max(2, geometry.width))
+    let rawH = Double(max(2, geometry.height))
+    let scale = min(1.0, 4096.0 / rawW, 4096.0 / rawH)
+    let clampedW = max(2, Int((rawW * scale).rounded()) & ~1)
+    let clampedH = max(2, Int((rawH * scale).rounded()) & ~1)
+    let useHiDPI = supportsHiDPI && clampedW >= 2200 && clampedH >= 1400
+    if useHiDPI {
+      return FullDesktopModeSpec(
+        pointWidth: min(2048, max(2, clampedW / 2)),
+        pointHeight: min(2048, max(2, clampedH / 2)),
+        pixelsPerPoint: 2
+      )
+    }
+    return FullDesktopModeSpec(
+      pointWidth: min(4096, max(2, clampedW & ~1)),
+      pointHeight: min(4096, max(2, clampedH & ~1)),
+      pixelsPerPoint: 1
+    )
+  }
+
+  /// Switches the virtual display between `.singleApp` (cropped virtual stage) and `.fullDesktop` (full desktop canvas),
+  /// returning the resulting effective pixel geometry.
+  @discardableResult
+  public func setDesktopMode(_ mode: DesktopMode, geometry newGeometry: DisplaySize? = nil) async -> DisplaySize {
+    desktopMode = mode
+    pointScale = 1
+    switch mode {
+    case .fullDesktop:
+      menuBarHeight = 0
+      let target = newGeometry ?? geometry
+      let spec = Self.fullDesktopModeSpec(for: target, supportsHiDPI: supportsHiDPI)
+      pixelsPerPoint = spec.pixelsPerPoint
+      geometry = spec.pixelSize
+      await applyWithHiDPIGuard(width: spec.pointWidth, height: spec.pointHeight)
+      return geometry
+    case .singleApp:
+      pixelsPerPoint = supportsHiDPI ? 2 : 1
+      menuBarHeight = savedSingleAppMenuBarHeight
+      let target = newGeometry ?? geometry
+      await resize(to: target)
+      let measured = measureMenuBar()
+      if measured != menuBarHeight {
+        menuBarHeight = measured
+        savedSingleAppMenuBarHeight = measured
+        await resize(to: target)
+      }
+      return geometry
+    }
+  }
+
   /// Gives the display a new size and returns once CoreGraphics and AppKit have settled on it.
   public func resize(to geometry: DisplaySize) async {
     self.geometry = geometry
     pointScale = 1
+    if desktopMode == .fullDesktop {
+      let spec = Self.fullDesktopModeSpec(for: geometry, supportsHiDPI: supportsHiDPI)
+      pixelsPerPoint = spec.pixelsPerPoint
+      self.geometry = spec.pixelSize
+      await applyWithHiDPIGuard(width: spec.pointWidth, height: spec.pointHeight)
+      return
+    }
     let chrome = menuBarHeight + Self.dockStrip
     let usable = usablePoints(for: geometry, chrome: chrome)
-    await apply(width: usable.width, height: usable.height + chrome)
+    await applyWithHiDPIGuard(width: usable.width, height: usable.height + chrome)
   }
 
   /// Gives `area` just the room for `size` in points, keeping the display's shape, and no less than the phone's own size,
@@ -156,6 +249,7 @@ public final class VirtualDisplay {
   /// to the phone's size for one that can. Returns whether the display's points changed.
   @discardableResult
   public func fit(_ size: CGSize) async -> Bool {
+    guard desktopMode == .singleApp else { return false }
     let chrome = menuBarHeight + Self.dockStrip
     let usable = usablePoints(for: geometry, chrome: chrome)
     let width = Double(usable.width)
@@ -176,6 +270,17 @@ public final class VirtualDisplay {
   /// highlights brighter than white on it; 0 is SDR. Found by trying: the private API names neither.
   private static let perceptualQuantizer: UInt32 = 1
 
+  private func applyWithHiDPIGuard(width: Int, height: Int) async {
+    await apply(width: width, height: height)
+    if pixelsPerPoint == 2,
+       let mode = CGDisplayCopyDisplayMode(id),
+       mode.pixelWidth == mode.width,
+       width > 2 {
+      await apply(width: width - 1, height: height)
+      await apply(width: width, height: height)
+    }
+  }
+
   /// Gives the display one mode `width` by `height` points, `pixelsPerPoint` pixels to each, and returns once it has it.
   private func apply(width: Int, height: Int) async {
     guard !isSettled(width: width, height: height, allowFallback1x: false) else { return }
@@ -195,17 +300,22 @@ public final class VirtualDisplay {
   }
 
   /// Pulls a pointer on this display into the usable area of `width` by `height` points so a shrink never clamps it
-  /// onto the bottom edge and wakes the Dock.
+  /// onto the bottom edge and wakes the Dock in `.singleApp` mode.
   private func keepPointerInside(width: Int, height: Int) {
     let bounds = CGDisplayBounds(id)
     guard let cursor = CGEvent(source: nil)?.location, bounds.contains(cursor) else { return }
-    let menuBar = CGFloat(menuBarHeight)
-    let safe = CGRect(
-      x: bounds.minX,
-      y: bounds.minY + menuBar,
-      width: CGFloat(width),
-      height: CGFloat(height - menuBarHeight - Self.dockStrip)
-    )
+    let safe: CGRect
+    if desktopMode == .fullDesktop {
+      safe = CGRect(x: bounds.minX, y: bounds.minY, width: CGFloat(width), height: CGFloat(height))
+    } else {
+      let menuBar = CGFloat(menuBarHeight)
+      safe = CGRect(
+        x: bounds.minX,
+        y: bounds.minY + menuBar,
+        width: CGFloat(width),
+        height: CGFloat(height - menuBarHeight - Self.dockStrip)
+      )
+    }
     guard safe.width > 0, safe.height > 0, !safe.contains(cursor) else { return }
     CGWarpMouseCursorPosition(CGPoint(
       x: min(max(cursor.x, safe.minX), safe.maxX - 1),

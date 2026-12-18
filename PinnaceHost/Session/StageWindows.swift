@@ -64,8 +64,27 @@ final class StageWindows {
     self.onTargetWindow = onTargetWindow
   }
 
+  /// Whether the session is currently in full desktop mode (disables single-window forcing and tracking).
+  private(set) var isFullDesktopMode = false
   /// Whether the stage shows a window.
   var showsWindow: Bool { placement != nil }
+
+  func setFullDesktopMode(_ enabled: Bool) {
+    isFullDesktopMode = enabled
+    if enabled {
+      onTargetPending()
+      cancelFollow(uncover: false)
+      placementWatch?.cancel()
+      placementWatch = nil
+      settling?.cancel()
+      settling = nil
+      windowsAtPlacement = nil
+      windowButtons = []
+      titleBarButtons = []
+    } else {
+      homes = WindowServer.frames()
+    }
+  }
 
   /// The `CGWindowID` of the window currently placed on the stage, when one is tracked.
   var currentWindowID: CGWindowID? {
@@ -75,6 +94,16 @@ final class StageWindows {
 
   /// Opens the app at `path` and puts its window on the stage, replying `launched` or `launchFailed`.
   func open(appAt path: String, reply: (ControlResponse) -> Void) async {
+    if isFullDesktopMode {
+      do throws(LaunchError) {
+        try await launcher.launchWithoutPlacing(appAt: path)
+        reply(.launched)
+        onPlaced()
+      } catch {
+        reply(.launchFailed(message: error.description))
+      }
+      return
+    }
     await launch(reply: reply) { room throws(LaunchError) in
       try await launcher.open(appAt: path, in: room)
     }
@@ -82,6 +111,16 @@ final class StageWindows {
 
   /// Puts window `id` on the stage, replying `launched` or `launchFailed`.
   func show(window id: CGWindowID, of processIdentifier: pid_t, reply: (ControlResponse) -> Void) async {
+    if isFullDesktopMode {
+      do throws(LaunchError) {
+        try await launcher.focusWithoutPlacing(window: id, of: processIdentifier)
+        reply(.launched)
+        onPlaced()
+      } catch {
+        reply(.launchFailed(message: error.description))
+      }
+      return
+    }
     await launch(showing: id, reply: reply) { room throws(LaunchError) in
       try await launcher.show(window: id, of: processIdentifier, in: room)
     }
@@ -91,6 +130,15 @@ final class StageWindows {
   /// stage the window it brings forward within 10 s, as Parallels Desktop's Control Center or a virtual machine it
   /// resumes: a new one, or one of that app's.
   func pressDockMenuItem(_ item: [Int], ofAppAt path: String, reply: (ControlResponse) -> Void) async {
+    if isFullDesktopMode {
+      do throws(MenuBarError) {
+        try await DockMenuReader().press(item, ofAppAt: path)
+        onPlaced()
+      } catch {
+        reply(.menuFailed(message: error.description))
+      }
+      return
+    }
     cancelFollow(uncover: false)
     onTargetPending()
     launching += 1
@@ -122,6 +170,7 @@ final class StageWindows {
   /// Stops post-launch settling and clears earlier room overrides before the stage itself changes size, so window events
   /// emitted mid-resize don't race against the new geometry.
   func stageWillResize() {
+    guard !isFullDesktopMode else { return }
     onTargetPending()
     settling?.cancel()
     settling = nil
@@ -130,6 +179,7 @@ final class StageWindows {
 
   /// The stage took a new size at its own scale again, which the shown window and any focused auxiliary panel follow.
   func stageResized() async {
+    guard !isFullDesktopMode else { return }
     await fitPlacedWindow(resized: true)
     guard let placement, placement.windowID != 0 else { return }
     if windowButtons.isEmpty {
@@ -146,6 +196,7 @@ final class StageWindows {
 
   /// The last session ended and the stage is no longer shown.
   func stageClosed() {
+    isFullDesktopMode = false
     onTargetPending()
     cancelFollow(uncover: false)
     windowsAtPlacement = nil
@@ -311,6 +362,7 @@ final class StageWindows {
   /// as Quick Look onto the stage if they opened elsewhere), or into another regular app when the shown window is still
   /// open on the stage.
   func focusChanged() async {
+    guard !isFullDesktopMode else { return }
     guard let placed = placement, launching == 0,
           let app = NSWorkspace.shared.frontmostApplication, app != .current, app.activationPolicy == .regular
     else { return }

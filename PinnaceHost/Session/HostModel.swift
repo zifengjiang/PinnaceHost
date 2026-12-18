@@ -46,11 +46,14 @@ final class HostModel {
   private(set) var disconnectedDisplays = 0
   private let launcher = AppLauncher()
   private let privacyScreen = PrivacyScreen()
+  private let mirrorController = DisplayMirrorController()
   private let pointer = StagePointer()
   private var keys = KeyInjector()
   /// The display every session shows, made at the size of the first one's phone; the operating session's phone resizes
   /// it.
   private var stage: VirtualDisplay?
+  /// Coordinates switching between `.singleApp` and `.fullDesktop` mode.
+  @ObservationIgnored private var desktopMode: DesktopModeController!
   /// The windows shown on the stage.
   @ObservationIgnored private var windows: StageWindows!
   /// Tracks target windows on a background queue and sends `windowSettled` to subscribed connections.
@@ -77,8 +80,6 @@ final class HostModel {
   /// The one session operating the Mac. The others watch: their input, launches, presses and unlocking are ignored, as
   /// two phones operating at once would fight over the pointer, the keys held and the window shown.
   private var controller: UUID?
-  private var pendingResize: DisplaySize?
-  private var isResizingStage = false
   /// The display of the last session to end, kept `spareTime` for the phone to come back to, as after a dropped
   /// connection.
   private var spareDisplay: VirtualDisplay?
@@ -143,7 +144,7 @@ final class HostModel {
       onTargetWindow: { [weak self] windowID in self?.windowSettler.watch(windowID: windowID) }
     )
     frontApp = FrontAppFeed(
-      stageArea: { [weak self] in self?.stage?.area },
+      stageArea: { [weak self] in self?.activeInteractionBounds },
       hasSessions: { [weak self] in self?.viewers.isEmpty == false },
       // Every caller of these replies runs on the main actor, so the sends stay in the order they were made.
       broadcast: Reply(
@@ -152,6 +153,99 @@ final class HostModel {
       ),
       tellController: { [weak self] in self?.tellController($0) }
     )
+    desktopMode = DesktopModeController(hooks: DesktopModeController.Hooks(
+      currentVirtualStage: { [weak self] in
+        self?.stage.map {
+          DesktopModeController.VirtualStageSnapshot(
+            id: $0.id,
+            geometry: $0.geometry,
+            menuBarHeight: $0.menuBarHeight,
+            area: $0.area,
+            fullBounds: $0.fullBounds
+          )
+        }
+      },
+      configureVirtualDisplay: { [weak self] mode, geometry in
+        guard let self, let stage = self.stage else { return nil }
+        if stage.desktopMode != mode {
+          _ = await stage.setDesktopMode(mode, geometry: geometry)
+        } else if let geometry {
+          await stage.resize(to: geometry)
+        }
+        return DesktopModeController.VirtualStageSnapshot(
+          id: stage.id,
+          geometry: stage.geometry,
+          menuBarHeight: stage.menuBarHeight,
+          area: stage.area,
+          fullBounds: stage.fullBounds
+        )
+      },
+      mirrorPhysicalDisplays: { [weak self] ontoID in
+        guard let self else { return .failed("HostModel released") }
+        let extraExcluded = Set([self.spareDisplay?.id].compactMap { $0 })
+        return await self.mirrorController.mirrorPhysicalDisplays(onto: ontoID, excluding: extraExcluded)
+      },
+      restoreMirror: { [weak self] virtualID in
+        guard let self else { return false }
+        return await self.mirrorController.restore(relocatingVirtualDisplay: virtualID)
+      },
+      fallbackMainDisplay: { [weak self] in
+        let stageID = self?.stage?.id
+        let mainID = CGMainDisplayID()
+        let targetID: CGDirectDisplayID = if mainID != 0, mainID != stageID {
+          mainID
+        } else {
+          DisplayMirrorController.Backend.live.onlineDisplayIDs().first { $0 != stageID } ?? mainID
+        }
+        guard targetID != 0, let size = DisplayMirrorController.clampedPixelSize(for: targetID) else { return nil }
+        return (id: targetID, size: size)
+      },
+      restoreSingleAppWindows: { [weak self] offStage in
+        _ = await self?.windows.restoreAll(offStage: offStage) ?? 0
+      },
+      setStageWindowsFullDesktop: { [weak self] enabled in
+        self?.windows.setFullDesktopMode(enabled)
+      },
+      onStageWillResize: { [weak self] in
+        self?.windows.stageWillResize()
+      },
+      onStageResized: { [weak self] in
+        await self?.windows.stageResized()
+      },
+      currentStageWindowID: { [weak self] in
+        self?.windows.currentWindowID
+      },
+      updateWindowSettler: { [weak self] displayID, menuBarHeight, targetWindowID in
+        self?.windowSettler.setDisplay(id: displayID, menuBarHeight: menuBarHeight)
+        if let targetWindowID {
+          self?.windowSettler.watch(windowID: targetWindowID)
+        }
+      },
+      cancelWindowSettlerTarget: { [weak self] in
+        self?.windowSettler.cancelCurrentTarget()
+      },
+      applyPrivacyAndDockPolicy: { [weak self] in
+        self?.applyPrivacyScreen()
+      },
+      setCaptureTarget: { [weak self] target in
+        self?.relayServer?.setCaptureTarget(target)
+      },
+      resizeStreamers: { [weak self] geometry in
+        self?.relayServer?.displayResized(to: geometry)
+      },
+      broadcastDesktopMode: { [weak self] mode, display in
+        self?.relayServer?.broadcastDesktopMode(mode, display: display)
+      },
+      broadcastControllerShowsWindow: { [weak self] _ in
+        self?.announceController()
+      },
+      releasePointerButtons: { [weak self] in
+        self?.pointer.releaseButtons()
+      },
+      followFocus: { [weak self] in
+        self?.frontApp.followFocus()
+      }
+    ))
     // Accessibility and Screen Recording are asked for in the setup window, not here.
     Task.detached(priority: .utility) { TouchBarSymbols.prepare() }
     relayFailure = trust == nil ? "无法在钥匙串中读取或创建这台 Mac 的密钥" : nil
@@ -281,14 +375,31 @@ final class HostModel {
     }
     viewers[id] = (key, trust?.displayName(for: key, fallback: "另一台设备") ?? "另一台设备")
     activeSessionCount = viewers.count
-    windowSettler.setDisplay(id: stage.id, menuBarHeight: stage.menuBarHeight)
+    let activeTarget = desktopMode.currentCaptureTarget
+    windowSettler.setDisplay(
+      id: activeTarget?.displayID ?? stage.id,
+      menuBarHeight: activeTarget?.menuBarHeight ?? stage.menuBarHeight
+    )
     // Told to the others now, and to this one with `sessionReady`.
     if role == .control { takeControl(for: id) }
     applyPrivacyScreen()
     return RelayServer.SessionStart(
-      displayID: stage.id, menuBarHeight: stage.menuBarHeight, display: stage.geometry,
-      highDynamicRange: stage.highDynamicRange, controller: controller(seenBy: id), showsWindow: windows.showsWindow
+      displayID: activeTarget?.displayID ?? stage.id,
+      menuBarHeight: activeTarget?.menuBarHeight ?? stage.menuBarHeight,
+      display: activeTarget?.geometry ?? stage.geometry,
+      desktopMode: desktopMode.mode,
+      highDynamicRange: stage.highDynamicRange,
+      controller: controller(seenBy: id),
+      showsWindow: desktopMode.mode == .fullDesktop || windows.showsWindow
     )
+  }
+
+  private var activeInteractionBounds: CGRect? {
+    if desktopMode.mode == .fullDesktop, let captureID = desktopMode.activeCaptureDisplayID {
+      let bounds = CGDisplayBounds(captureID)
+      return bounds.width > 0 && bounds.height > 0 ? bounds : stage?.fullBounds
+    }
+    return stage?.area
   }
 
   /// Makes session `id` the one operating the Mac, and tells every session.
@@ -304,8 +415,9 @@ final class HostModel {
   }
 
   private func announceController() {
+    let shows = desktopMode.mode == .fullDesktop || windows.showsWindow
     viewers.keys.forEach { id in
-      relayServer?.send(.controller(controller(seenBy: id), showsWindow: windows.showsWindow), to: id)
+      relayServer?.send(.controller(controller(seenBy: id), showsWindow: shows), to: id)
     }
   }
 
@@ -322,26 +434,11 @@ final class HostModel {
 
   func resize(session id: UUID, to geometry: DisplaySize) async {
     guard id == controller, stage != nil else { return }
-    pendingResize = geometry
-    guard !isResizingStage else { return }
-    isResizingStage = true
-    defer { isResizingStage = false }
-    while let target = pendingResize, let stage {
-      pendingResize = nil
-      windows.stageWillResize()
-      await stage.resize(to: target)
-      guard pendingResize == nil else { continue }
-      await windows.stageResized()
-      relayServer?.displayResized(to: stage.geometry)
-      if let windowID = windows.currentWindowID {
-        windowSettler.watch(windowID: windowID)
-      }
-      frontApp.followFocus()
-    }
+    await desktopMode.resize(to: geometry)
   }
 
   /// Once the last session ends, gives the Mac back at once, then puts back the windows shown, and keeps the stage
-  /// `spareTime` for the phone to come back to.
+  /// `spareTime` for the phone to come back to (or releases it immediately if ending from `.fullDesktop` mode).
   func endSession(id: UUID) async {
     windowSettler.unsubscribe(session: id)
     clipboardSync.unsubscribe(session: id)
@@ -355,7 +452,6 @@ final class HostModel {
     activeSessionCount = viewers.count
     if controller == id {
       controller = nil
-      pendingResize = nil
       // A phone gone mid-drag or with a modifier down would leave it held, and the Mac's own clicks and typing with it.
       pointer.releaseButtons()
       keys.releaseModifiers()
@@ -365,10 +461,19 @@ final class HostModel {
     let start = ContinuousClock.now
     // Before the cover comes off, so the Mac a phone unlocked is never left open at the desk.
     if relocks, !ScreenLock.isLocked { ScreenLock.lock() }
-    self.stage = nil
     windowSettler.sessionEnded()
     windows.stageClosed()
-    keepSpare(stage)
+    let toreDownFullDesktop = await desktopMode.teardownOnLastSessionEnd()
+    guard viewers.isEmpty else { return }
+    let wasFullDesktop = toreDownFullDesktop || stage.desktopMode == .fullDesktop
+    self.stage = nil
+    if wasFullDesktop {
+      // Do not keep a full-desktop virtual display around as a spare after disconnect so no orphan screen remains.
+      spareDisplay = nil
+      releaseDisplayAwakeAfterTeardown()
+    } else {
+      keepSpare(stage)
+    }
     // Before the window goes back, which takes seconds: the cover takes every click and the pointer stays hidden.
     applyPrivacyScreen()
     // Left on the stage, kept as the spare, the pointer would keep the Mac's attention on a display nobody sees: the
@@ -382,6 +487,20 @@ final class HostModel {
     let restored = await windows.restoreAll(offStage: CGDisplayBounds(stage.id))
     guard restored > 0 else { return }
     sessionLog.notice("Session \(id.uuidString, privacy: .public) \(restored) windows restored in \(ContinuousClock.now - start, privacy: .public)")
+  }
+
+  /// Releases `displayAwake` after a brief settle window so WindowServer tears down the released virtual display
+  /// before physical displays can sleep.
+  private func releaseDisplayAwakeAfterTeardown() {
+    spareRelease?.cancel()
+    spareRelease = Task {
+      try? await Task.sleep(for: .seconds(1))
+      guard !Task.isCancelled, viewers.isEmpty, spareDisplay == nil else { return }
+      if displayAwake != 0 {
+        IOPMAssertionRelease(displayAwake)
+        displayAwake = 0
+      }
+    }
   }
 
   /// Keeps `display` `spareTime` for the phone to come back to, then lets the displays sleep if no session is left.
@@ -401,7 +520,7 @@ final class HostModel {
 
   private static let spareTime = Duration.seconds(5)
 
-  /// Covers the Mac's own displays, the pointer clear over them, while any session runs.
+  /// Covers the Mac's own displays, the pointer clear over them (or pass-through in `.fullDesktop`), while any session runs.
   private func applyPrivacyScreen() {
     guard !viewers.isEmpty else {
       privacyScreen.uncover()
@@ -411,9 +530,15 @@ final class HostModel {
       dock = nil
       return
     }
-    privacyScreen.cover(keeping: Set([stage?.id, spareDisplay?.id].compactMap { $0 }))
+    let policy = desktopMode.privacyScreenPolicy(virtualDisplayID: stage?.id, spareDisplayID: spareDisplay?.id)
+    privacyScreen.cover(keeping: policy.kept, passThrough: policy.passThrough)
     if keyboardLayout == nil { keyboardLayout = KeyboardLayoutHold() }
-    if dock == nil { dock = DockHold() }
+    if policy.holdDock {
+      if dock == nil { dock = DockHold() }
+    } else {
+      dock?.release()
+      dock = nil
+    }
   }
 
   /// Answers the phone's requests once its session is ready.
@@ -421,7 +546,7 @@ final class HostModel {
     switch request {
     // A Dock menu shows on the Mac as it is read, so only the operating phone opens one.
     case .leaveTextInput, .openApp, .showWindow, .closeWindow, .pressMenuItem, .pressTouchBarItem, .setTouchBarValue,
-      .unlock, .fetchDockMenu, .pressDockMenuItem, .authPromptRespond, .restartManagedService:
+      .unlock, .fetchDockMenu, .pressDockMenuItem, .authPromptRespond, .restartManagedService, .setDesktopMode:
       guard id == controller else { return }
     case .takeControl:
       return takeControl(for: id)
@@ -515,6 +640,8 @@ final class HostModel {
       await authPromptMonitor.respond(id: promptID, approved: approved, password: password, reply: reply.control)
     case .restartManagedService(let service):
       await managedServices.restart(service, reply: reply.control)
+    case .setDesktopMode(let mode, let display):
+      await desktopMode.setMode(mode, display: display)
     default:
       guard let response = await frontApp.menuResponse(to: request) else { return }
       reply(response)
@@ -524,23 +651,27 @@ final class HostModel {
   /// Applies the phone's input to the Mac, from the phone operating it only.
   func handleInput(_ input: RelayInput, from id: UUID) {
     guard id == controller else { return }
+    let avoidedButtons = desktopMode.mode == .fullDesktop ? [] : windows.titleBarButtons
     switch input {
     case .event(.pointer(let x, let y, let buttons)):
-      guard let area = stage?.area else { return }
-      pointer.move(x: x, y: y, buttons: buttons, in: area, avoiding: windows.titleBarButtons)
+      guard let area = activeInteractionBounds else { return }
+      pointer.move(x: x, y: y, buttons: buttons, in: area, avoiding: avoidedButtons)
       cursorShapeMonitor.pointerDidMove()
     case .event(.stylus(let x, let y, let pressure, let tiltX, let tiltY, let buttons, let phase)):
-      guard let area = stage?.area else { return }
+      guard let area = activeInteractionBounds else { return }
       pointer.stylus(
         x: x, y: y, pressure: pressure, tiltX: tiltX, tiltY: tiltY,
-        buttons: buttons, phase: phase, in: area, avoiding: windows.titleBarButtons
+        buttons: buttons, phase: phase, in: area, avoiding: avoidedButtons
       )
       cursorShapeMonitor.pointerDidMove()
     case .event(.scroll(let x, let y, let dx, let dy, let phase)):
-      guard let stage else { return }
-      pointer.scroll(x: x, y: y, dx: dx, dy: dy, phase: phase, on: stage)
+      guard let area = activeInteractionBounds else { return }
+      pointer.scroll(
+        x: x, y: y, dx: dx, dy: dy, phase: phase,
+        in: area, currentArea: { [weak self] in self?.activeInteractionBounds }
+      )
     case .event(.magnify(let x, let y, let amount, let phase)):
-      guard let area = stage?.area else { return }
+      guard let area = activeInteractionBounds else { return }
       pointer.magnify(x: x, y: y, amount: amount, phase: phase, in: area)
     case .event(.key(let keysym, let down)):
       keys.key(keysym, down: down)
@@ -612,7 +743,7 @@ final class HostModel {
       },
       extendedFeatures: [
         .dynamicStreamControl, .richClipboard, .fileTransfer, .windowSettled, .clipboard,
-        .stylusPressure, .authApproval, .processRecovery, .cursorShape,
+        .stylusPressure, .authApproval, .processRecovery, .cursorShape, .fullDesktop,
       ],
       onBeginSession: { [weak self] id, options, role, key in
         guard let self else { throw CancellationError() }
