@@ -7,7 +7,8 @@ import PinnaceProtocol
 private let log = Logger.host("DesktopMode")
 
 /// Coordinates serialized transitions between `.singleApp` (cropped virtual stage) and `.fullDesktop`
-/// (full macOS desktop via virtual display mirror master, or direct main display fallback).
+/// (safe Tier 2 direct main-display capture via `CGMainDisplayID()`, with Tier 1 hardware mirroring disabled by default
+/// due to the macOS 27.4 SkyLight `PKGManagedMenuSpaceSetNeedsMenuBarRebuildType` WindowServer deadlock).
 @MainActor
 final class DesktopModeController {
   enum ActiveBackend: Equatable, Sendable {
@@ -57,7 +58,14 @@ final class DesktopModeController {
     var waiters: [CheckedContinuation<Void, Never>]
   }
 
+  /// Disabled by default: Tier 1 hardware mirroring (`CGConfigureDisplayMirrorOfDisplay` /
+  /// `CGCompleteDisplayConfiguration`) triggers a macOS 27.4 (`26D5036g`) SkyLight
+  /// (`PKGManagedMenuSpaceSetNeedsMenuBarRebuildType`) vs CoreAnimation `render-server` 40s WindowServer Watchdog
+  /// deadlock. Full desktop mode therefore uses safe Tier 2 direct main-display capture (`CGMainDisplayID()`).
+  static let defaultAllowHardwareMirroring = false
+
   private let hooks: Hooks
+  let allowHardwareMirroring: Bool
   private(set) var mode: DesktopMode = .singleApp
   private(set) var backend: ActiveBackend = .singleApp
   private(set) var activeCaptureDisplayID: CGDirectDisplayID?
@@ -69,8 +77,9 @@ final class DesktopModeController {
   private var isTearingDown = false
   private var teardownWaiters: [CheckedContinuation<Void, Never>] = []
 
-  init(hooks: Hooks) {
+  init(hooks: Hooks, allowHardwareMirroring: Bool = DesktopModeController.defaultAllowHardwareMirroring) {
     self.hooks = hooks
+    self.allowHardwareMirroring = allowHardwareMirroring
   }
 
   /// Active `ScreenStreamer.CaptureTarget` for newly joining sessions while a session is already running.
@@ -137,8 +146,13 @@ final class DesktopModeController {
     hooks.releasePointerButtons()
     hooks.cancelWindowSettlerTarget()
     hooks.setStageWindowsFullDesktop(false)
-    let stageID = hooks.currentVirtualStage()?.id
-    let restored = await hooks.restoreMirror(stageID)
+    let restored: Bool
+    if case .fullDesktopVirtualMirror = backend {
+      let stageID = hooks.currentVirtualStage()?.id
+      restored = await hooks.restoreMirror(stageID)
+    } else {
+      restored = false
+    }
 
     mode = .singleApp
     backend = .singleApp
@@ -224,35 +238,20 @@ final class DesktopModeController {
     hooks.setStageWindowsFullDesktop(true)
     await hooks.restoreSingleAppWindows(stage.fullBounds)
 
-    guard let configured = await hooks.configureVirtualDisplay(.fullDesktop, targetGeometry) else {
-      hooks.setStageWindowsFullDesktop(false)
-      hooks.applyPrivacyAndDockPolicy()
-      return
-    }
-
-    let mirrorOutcome = await hooks.mirrorPhysicalDisplays(configured.id)
-    switch mirrorOutcome {
-    case .mirrored:
-      mode = .fullDesktop
-      backend = .fullDesktopVirtualMirror(displayID: configured.id)
-      activeCaptureDisplayID = configured.id
-      activeDisplaySize = configured.geometry
-
-    case .headless:
-      mode = .fullDesktop
-      backend = .fullDesktopVirtualHeadless(displayID: configured.id)
-      activeCaptureDisplayID = configured.id
-      activeDisplaySize = configured.geometry
-
-    case .failed(let reason):
-      log.error("Tier 1 virtual mirror failed (\(reason, privacy: .public)); trying Tier 2 main display fallback")
-      _ = await hooks.configureVirtualDisplay(.singleApp, preFullDesktopGeometry ?? stage.geometry)
-      if let fallback = hooks.fallbackMainDisplay() {
+    if !allowHardwareMirroring {
+      if let fallback = hooks.fallbackMainDisplay(), fallback.id != stage.id {
         let captureSize = Self.aspectPreservingCaptureSize(native: fallback.size, requested: targetGeometry)
+        log.notice("Entering fullDesktop via safe Tier 2 direct main display capture \(fallback.id) (\(captureSize.width)x\(captureSize.height)); Tier 1 hardware mirroring disabled")
         mode = .fullDesktop
         backend = .fullDesktopMainDisplayFallback(displayID: fallback.id)
         activeCaptureDisplayID = fallback.id
         activeDisplaySize = captureSize
+      } else if let configured = await hooks.configureVirtualDisplay(.fullDesktop, targetGeometry) {
+        log.notice("No physical main display available; entering fullDesktop headlessly on virtual display \(configured.id)")
+        mode = .fullDesktop
+        backend = .fullDesktopVirtualHeadless(displayID: configured.id)
+        activeCaptureDisplayID = configured.id
+        activeDisplaySize = configured.geometry
       } else {
         hooks.setStageWindowsFullDesktop(false)
         mode = .singleApp
@@ -262,6 +261,47 @@ final class DesktopModeController {
         hooks.applyPrivacyAndDockPolicy()
         hooks.broadcastDesktopMode(.singleApp, stage.geometry)
         return
+      }
+    } else {
+      guard let configured = await hooks.configureVirtualDisplay(.fullDesktop, targetGeometry) else {
+        hooks.setStageWindowsFullDesktop(false)
+        hooks.applyPrivacyAndDockPolicy()
+        return
+      }
+
+      let mirrorOutcome = await hooks.mirrorPhysicalDisplays(configured.id)
+      switch mirrorOutcome {
+      case .mirrored:
+        mode = .fullDesktop
+        backend = .fullDesktopVirtualMirror(displayID: configured.id)
+        activeCaptureDisplayID = configured.id
+        activeDisplaySize = configured.geometry
+
+      case .headless:
+        mode = .fullDesktop
+        backend = .fullDesktopVirtualHeadless(displayID: configured.id)
+        activeCaptureDisplayID = configured.id
+        activeDisplaySize = configured.geometry
+
+      case .failed(let reason):
+        log.error("Tier 1 virtual mirror failed (\(reason, privacy: .public)); trying Tier 2 main display fallback")
+        _ = await hooks.configureVirtualDisplay(.singleApp, preFullDesktopGeometry ?? stage.geometry)
+        if let fallback = hooks.fallbackMainDisplay() {
+          let captureSize = Self.aspectPreservingCaptureSize(native: fallback.size, requested: targetGeometry)
+          mode = .fullDesktop
+          backend = .fullDesktopMainDisplayFallback(displayID: fallback.id)
+          activeCaptureDisplayID = fallback.id
+          activeDisplaySize = captureSize
+        } else {
+          hooks.setStageWindowsFullDesktop(false)
+          mode = .singleApp
+          backend = .singleApp
+          activeCaptureDisplayID = stage.id
+          activeDisplaySize = stage.geometry
+          hooks.applyPrivacyAndDockPolicy()
+          hooks.broadcastDesktopMode(.singleApp, stage.geometry)
+          return
+        }
       }
     }
 
@@ -293,7 +333,17 @@ final class DesktopModeController {
     let restoreSize = requestedDisplay ?? preFullDesktopGeometry ?? stage?.geometry
     preFullDesktopGeometry = nil
 
-    let restoredStage = await hooks.configureVirtualDisplay(.singleApp, restoreSize)
+    let needsVirtualReconfigure: Bool = switch backend {
+    case .fullDesktopMainDisplayFallback:
+      restoreSize != nil && restoreSize != stage?.geometry
+    case .fullDesktopVirtualMirror, .fullDesktopVirtualHeadless, .singleApp:
+      true
+    }
+    let restoredStage: VirtualStageSnapshot? = if needsVirtualReconfigure {
+      await hooks.configureVirtualDisplay(.singleApp, restoreSize)
+    } else {
+      stage
+    }
     mode = .singleApp
     backend = .singleApp
     activeCaptureDisplayID = restoredStage?.id ?? stage?.id
@@ -345,10 +395,13 @@ final class DesktopModeController {
       let effectiveSize = hooks.fallbackMainDisplay().map {
         Self.aspectPreservingCaptureSize(native: $0.size, requested: geometry)
       } ?? DisplayMirrorController.clampToEncoderLimit(width: geometry.width, height: geometry.height)
+      let changed = activeCaptureDisplayID != mainID || activeDisplaySize != effectiveSize
       activeCaptureDisplayID = mainID
       activeDisplaySize = effectiveSize
       hooks.applyPrivacyAndDockPolicy()
-      hooks.resizeStreamers(effectiveSize)
+      if changed {
+        hooks.resizeStreamers(effectiveSize)
+      }
       hooks.broadcastDesktopMode(.fullDesktop, effectiveSize)
       hooks.followFocus()
     }

@@ -46,6 +46,8 @@ final class HostModel {
   private(set) var disconnectedDisplays = 0
   private let launcher = AppLauncher()
   private let privacyScreen = PrivacyScreen()
+  /// Disabled by default (`DisplayMirrorController.defaultHardwareMirroringEnabled == false`) due to a macOS 27.4
+  /// SkyLight (`PKGManagedMenuSpaceSetNeedsMenuBarRebuildType`) WindowServer Watchdog deadlock.
   private let mirrorController = DisplayMirrorController()
   private let pointer = StagePointer()
   private var keys = KeyInjector()
@@ -190,12 +192,12 @@ final class HostModel {
         return await self.mirrorController.restore(relocatingVirtualDisplay: virtualID)
       },
       fallbackMainDisplay: { [weak self] in
-        let stageID = self?.stage?.id
+        let excludedIDs = Set([self?.stage?.id, self?.spareDisplay?.id].compactMap { $0 })
         let mainID = CGMainDisplayID()
-        let targetID: CGDirectDisplayID = if mainID != 0, mainID != stageID {
+        let targetID: CGDirectDisplayID = if mainID != 0, !excludedIDs.contains(mainID) {
           mainID
         } else {
-          DisplayMirrorController.Backend.live.onlineDisplayIDs().first { $0 != stageID } ?? mainID
+          DisplayMirrorController.Backend.live.onlineDisplayIDs().first { !excludedIDs.contains($0) } ?? mainID
         }
         guard targetID != 0, let size = DisplayMirrorController.clampedPixelSize(for: targetID) else { return nil }
         return (id: targetID, size: size)
