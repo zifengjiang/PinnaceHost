@@ -1000,7 +1000,7 @@ nonisolated struct AudioPipelineTests {
       .appendingPathComponent("pinnace_tap_test_\(UUID().uuidString).wav")
     defer { try? FileManager.default.removeItem(at: wavURL) }
 
-    let toneFrames = 57_600 // 1.2s at 48 kHz
+    let toneFrames = 240_000 // 5.0s at 48 kHz so one afplay instance spans all 3 phases across TCC startup
     let wavFormat = AVAudioFormat(
       commonFormat: .pcmFormatFloat32,
       sampleRate: 48_000,
@@ -1091,19 +1091,21 @@ nonisolated struct AudioPipelineTests {
     // Allow the Core Audio process tap stream to settle before launching afplay.
     Thread.sleep(forTimeInterval: 0.08)
 
-    func playToneMuted(durationSec: TimeInterval) throws {
-      let proc = Process()
-      proc.executableURL = URL(fileURLWithPath: "/usr/bin/afplay")
-      proc.arguments = ["-v", "0.04", wavURL.path]
-      try proc.run()
-      defer {
-        if proc.isRunning { proc.terminate() }
-        proc.waitUntilExit()
-      }
-      Thread.sleep(forTimeInterval: durationSec)
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/afplay")
+    proc.arguments = ["-v", "0.04", wavURL.path]
+    try proc.run()
+    defer {
+      if proc.isRunning { proc.terminate() }
+      proc.waitUntilExit()
     }
 
-    try playToneMuted(durationSec: 0.55)
+    let phase1Deadline = ContinuousClock.now + .milliseconds(2500)
+    while ContinuousClock.now < phase1Deadline {
+      if captureState.withLock({ $0.callbacks }) > 0 { break }
+      Thread.sleep(forTimeInterval: 0.01)
+    }
+    Thread.sleep(forTimeInterval: 0.25)
     tapQueue.sync {}
 
     let phase1 = captureState.withLock { $0 }
@@ -1154,7 +1156,7 @@ nonisolated struct AudioPipelineTests {
     #expect(unmutedDiag.sourceSampleRate == 48_000)
     #expect(unmutedDiag.capturePath == "tap-only-48k")
     let cbBeforeUnmuted = captureState.withLock { $0.callbacks }
-    let unmutedDeadline = ContinuousClock.now + .milliseconds(400)
+    let unmutedDeadline = ContinuousClock.now + .milliseconds(1500)
     while ContinuousClock.now < unmutedDeadline {
       if captureState.withLock({ $0.callbacks }) > cbBeforeUnmuted { break }
       Thread.sleep(forTimeInterval: 0.01)
@@ -1176,11 +1178,13 @@ nonisolated struct AudioPipelineTests {
       $0.sampleRates.removeAll(keepingCapacity: true)
       $0.callbacks = 0
     }
-    try playToneMuted(durationSec: 0.45)
-    let phase2Deadline = ContinuousClock.now + .milliseconds(500)
+    let phase2Deadline = ContinuousClock.now + .milliseconds(1500)
     while ContinuousClock.now < phase2Deadline {
       if captureState.withLock({ $0.callbacks }) > 0 { break }
       Thread.sleep(forTimeInterval: 0.01)
+    }
+    if phase1Peak > 0 {
+      Thread.sleep(forTimeInterval: 0.15)
     }
     tapQueue.sync {}
 

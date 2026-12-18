@@ -53,7 +53,8 @@ final class HostModel {
   private var keys = KeyInjector()
   /// The display every session shows, made at the size of the first one's phone; the operating session's phone resizes
   /// it.
-  private var stage: VirtualDisplay?
+  @ObservationIgnored private let stageLifecycle = HostStageLifecycle<VirtualDisplay>()
+  private var stage: VirtualDisplay? { stageLifecycle.stage }
   /// Coordinates switching between `.singleApp` and `.fullDesktop` mode.
   @ObservationIgnored private var desktopMode: DesktopModeController!
   /// The windows shown on the stage.
@@ -73,15 +74,11 @@ final class HostModel {
   @ObservationIgnored private nonisolated let relayRouter = RelayRouter()
   /// The frontmost app's menu bar, Touch Bar and text input, for the phones.
   @ObservationIgnored private var frontApp: FrontAppFeed!
-  /// Makes `stage` while sessions begin without one; they all wait for it.
-  private var stageMaking: Task<Void, Never>?
-  /// Sessions waiting for `stage`, which leave the set if their phone goes meanwhile.
-  private var startingSessions: Set<UUID> = []
   /// The sessions showing `stage`, with their device's key and name.
-  private var viewers: [UUID: (key: String, name: String)] = [:]
+  private var viewers: [UUID: HostStageLifecycle<VirtualDisplay>.Viewer] { stageLifecycle.viewers }
   /// The one session operating the Mac. The others watch: their input, launches, presses and unlocking are ignored, as
   /// two phones operating at once would fight over the pointer, the keys held and the window shown.
-  private var controller: UUID?
+  private var controller: UUID? { stageLifecycle.controller }
   /// The display of the last session to end, kept `spareTime` for the phone to come back to, as after a dropped
   /// connection.
   private var spareDisplay: VirtualDisplay?
@@ -324,7 +321,8 @@ final class HostModel {
     // unlocked and its pointer on a display gone: the sessions end as if their phones had left.
     HostAppDelegate.beforeQuit = { [weak self] in
       guard let self else { return }
-      for id in viewers.keys { await endSession(id: id) }
+      for id in Array(stageLifecycle.viewers.keys) { await endSession(id: id) }
+      await stageLifecycle.waitForTeardown()
     }
   }
 
@@ -332,59 +330,58 @@ final class HostModel {
   /// Mac's displays out. With `.control` the session operates the Mac from now on, and the one that did watches.
   func beginSession(id: UUID, options: SessionOptions, role: SessionRole, key: String) async throws -> RelayServer.SessionStart {
     guard CGPreflightScreenCaptureAccess() else { throw HostFailure.screenRecording }
-    spareRelease?.cancel()
-    var activity: IOPMAssertionID = 0
-    IOPMAssertionDeclareUserActivity("Pinnace" as CFString, kIOPMUserActiveLocal, &activity)
-    if displayAwake == 0 {
-      IOPMAssertionCreateWithName(
-        kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn),
-        "Pinnace" as CFString, &displayAwake
-      )
-    }
-    startingSessions.insert(id)
-    defer { startingSessions.remove(id) }
-    if stage == nil {
-      let making = stageMaking ?? Task {
-        defer { stageMaking = nil }
-        if let spareDisplay, spareDisplay.highDynamicRange == options.hdr {
-          self.spareDisplay = nil
-          await spareDisplay.resize(to: options.display)
-          stage = spareDisplay
-          return
+    let stage: VirtualDisplay
+    do {
+      stage = try await stageLifecycle.beginSession(
+        id: id,
+        key: key,
+        name: trust?.displayName(for: key, fallback: "另一台设备") ?? "另一台设备",
+        onBeforeAcquireStage: { [self] in
+          spareRelease?.cancel()
+          var activity: IOPMAssertionID = 0
+          IOPMAssertionDeclareUserActivity("Pinnace" as CFString, kIOPMUserActiveLocal, &activity)
+          if displayAwake == 0 {
+            IOPMAssertionCreateWithName(
+              kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn),
+              "Pinnace" as CFString, &displayAwake
+            )
+          }
+        },
+        makeStage: { [self] in
+          if let spareDisplay, spareDisplay.highDynamicRange == options.hdr {
+            self.spareDisplay = nil
+            await spareDisplay.resize(to: options.display)
+            return spareDisplay
+          }
+          // A spare of the other dynamic range, the phone's HDR setting changed since, goes first.
+          spareDisplay = nil
+          windows.stageWillBeMade()
+          return await VirtualDisplay(options.display, highDynamicRange: options.hdr)
+        },
+        onCancelledOrphanStage: { [self] orphan in
+          keepSpare(orphan)
+          applyPrivacyScreen()
+        },
+        onFirstViewer: { [self] in
+          pointerHome = CGEvent(source: nil)?.location
+          relocks = ScreenLock.isLocked
+        },
+        onViewerJoined: { [self] joinedStage in
+          activeSessionCount = viewers.count
+          let activeTarget = desktopMode.currentCaptureTarget
+          windowSettler.setDisplay(
+            id: activeTarget?.displayID ?? joinedStage.id,
+            menuBarHeight: activeTarget?.menuBarHeight ?? joinedStage.menuBarHeight
+          )
+          // Told to the others now, and to this one with `sessionReady`.
+          if role == .control { takeControl(for: id) }
+          applyPrivacyScreen()
         }
-        // A spare of the other dynamic range, the phone's HDR setting changed since, goes first.
-        spareDisplay = nil
-        windows.stageWillBeMade()
-        stage = await VirtualDisplay(options.display, highDynamicRange: options.hdr)
-      }
-      stageMaking = making
-      await making.value
+      )
+    } catch HostStageLifecycleError.stageUnavailable {
+      throw HostFailure.virtualDisplay
     }
-    guard let stage else { throw HostFailure.virtualDisplay }
-    // The session ended while the stage was made, and `endSession` found nothing to end: left in, the stage would keep
-    // the privacy screen up for good, if no other session shows it.
-    guard startingSessions.contains(id) else {
-      if viewers.isEmpty, startingSessions.isEmpty {
-        self.stage = nil
-        keepSpare(stage)
-        applyPrivacyScreen()
-      }
-      throw CancellationError()
-    }
-    if viewers.isEmpty {
-      pointerHome = CGEvent(source: nil)?.location
-      relocks = ScreenLock.isLocked
-    }
-    viewers[id] = (key, trust?.displayName(for: key, fallback: "另一台设备") ?? "另一台设备")
-    activeSessionCount = viewers.count
     let activeTarget = desktopMode.currentCaptureTarget
-    windowSettler.setDisplay(
-      id: activeTarget?.displayID ?? stage.id,
-      menuBarHeight: activeTarget?.menuBarHeight ?? stage.menuBarHeight
-    )
-    // Told to the others now, and to this one with `sessionReady`.
-    if role == .control { takeControl(for: id) }
-    applyPrivacyScreen()
     return RelayServer.SessionStart(
       displayID: activeTarget?.displayID ?? stage.id,
       menuBarHeight: activeTarget?.menuBarHeight ?? stage.menuBarHeight,
@@ -410,7 +407,7 @@ final class HostModel {
     // Whatever the last one held would stay held, under the new one's fingers.
     pointer.releaseButtons()
     keys.releaseModifiers()
-    controller = id
+    stageLifecycle.setController(id)
     announceController()
     // The new one's keyboard follows the input focus is in.
     frontApp.followFocus()
@@ -447,48 +444,49 @@ final class HostModel {
     authPromptMonitor.unsubscribe(session: id)
     cursorShapeMonitor.unsubscribe(session: id)
     fileTransfers.sessionEnded(sessionID: id)
-    guard viewers.removeValue(forKey: id) != nil else {
-      startingSessions.remove(id)
-      return
-    }
-    activeSessionCount = viewers.count
-    if controller == id {
-      controller = nil
-      // A phone gone mid-drag or with a modifier down would leave it held, and the Mac's own clicks and typing with it.
-      pointer.releaseButtons()
-      keys.releaseModifiers()
-      announceController()
-    }
-    guard viewers.isEmpty, let stage else { return }
-    let start = ContinuousClock.now
-    // Before the cover comes off, so the Mac a phone unlocked is never left open at the desk.
-    if relocks, !ScreenLock.isLocked { ScreenLock.lock() }
-    windowSettler.sessionEnded()
-    windows.stageClosed()
-    let toreDownFullDesktop = await desktopMode.teardownOnLastSessionEnd()
-    guard viewers.isEmpty else { return }
-    let wasFullDesktop = toreDownFullDesktop || stage.desktopMode == .fullDesktop
-    self.stage = nil
-    if wasFullDesktop {
-      // Do not keep a full-desktop virtual display around as a spare after disconnect so no orphan screen remains.
-      spareDisplay = nil
-      releaseDisplayAwakeAfterTeardown()
-    } else {
-      keepSpare(stage)
-    }
-    // Before the window goes back, which takes seconds: the cover takes every click and the pointer stays hidden.
-    applyPrivacyScreen()
-    // Left on the stage, kept as the spare, the pointer would keep the Mac's attention on a display nobody sees: the
-    // menu bar, the Dock and the windows of apps brought up next would go there. A posted move, unlike a warp, also
-    // moves that attention.
-    if let pointerHome, let location = CGEvent(source: nil)?.location, CGDisplayBounds(stage.id).contains(location) {
-      pointer.move(to: pointerHome)
-    }
-    pointerHome = nil
-    sessionLog.notice("Session \(id.uuidString, privacy: .public) ended; Mac uncovered in \(ContinuousClock.now - start, privacy: .public)")
-    let restored = await windows.restoreAll(offStage: CGDisplayBounds(stage.id))
-    guard restored > 0 else { return }
-    sessionLog.notice("Session \(id.uuidString, privacy: .public) \(restored) windows restored in \(ContinuousClock.now - start, privacy: .public)")
+    await stageLifecycle.endSession(
+      id: id,
+      onViewerRemoved: { [self] wasController in
+        activeSessionCount = viewers.count
+        if wasController {
+          // A phone gone mid-drag or with a modifier down would leave it held, and the Mac's own clicks and typing with it.
+          pointer.releaseButtons()
+          keys.releaseModifiers()
+          announceController()
+        }
+      },
+      teardownLastSession: { [self] stage in
+        let start = ContinuousClock.now
+        let stageBounds = CGDisplayBounds(stage.id)
+        // Before the cover comes off, so the Mac a phone unlocked is never left open at the desk.
+        if relocks, !ScreenLock.isLocked { ScreenLock.lock() }
+        windowSettler.sessionEnded()
+        windows.stageClosed()
+        let toreDownFullDesktop = await desktopMode.teardownOnLastSessionEnd()
+        let wasFullDesktop = toreDownFullDesktop || stage.desktopMode == .fullDesktop
+        stageLifecycle.clearStage()
+        if wasFullDesktop {
+          // Do not keep a full-desktop virtual display around as a spare after disconnect so no orphan screen remains.
+          spareDisplay = nil
+          releaseDisplayAwakeAfterTeardown()
+        } else {
+          keepSpare(stage)
+        }
+        // Before the window goes back, which takes seconds: the cover takes every click and the pointer stays hidden.
+        applyPrivacyScreen()
+        // Left on the stage, kept as the spare, the pointer would keep the Mac's attention on a display nobody sees: the
+        // menu bar, the Dock and the windows of apps brought up next would go there. A posted move, unlike a warp, also
+        // moves that attention.
+        if let pointerHome, let location = CGEvent(source: nil)?.location, stageBounds.contains(location) {
+          pointer.move(to: pointerHome)
+        }
+        pointerHome = nil
+        sessionLog.notice("Session \(id.uuidString, privacy: .public) ended; Mac uncovered in \(ContinuousClock.now - start, privacy: .public)")
+        let restored = await windows.restoreAll(offStage: stageBounds)
+        guard restored > 0 else { return }
+        sessionLog.notice("Session \(id.uuidString, privacy: .public) \(restored) windows restored in \(ContinuousClock.now - start, privacy: .public)")
+      }
+    )
   }
 
   /// Releases `displayAwake` after a brief settle window so WindowServer tears down the released virtual display

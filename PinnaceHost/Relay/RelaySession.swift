@@ -80,6 +80,14 @@ nonisolated final class RelaySession: @unchecked Sendable {
   /// edit the one before it; a slow request like the launcher's never holds it up.
   private let input: AsyncStream<RelayInput>.Continuation
 
+  private nonisolated enum OrderedControlAction: Sendable {
+    case resize(DisplaySize)
+    case control(ControlRequest, Reply)
+  }
+
+  /// Control requests that mutate display/ownership state are serialized to `@MainActor` in strict FIFO order.
+  private let orderedControl: OrderedControlDispatcher<OrderedControlAction>
+
   private var stopped = false
   private var admission = Admission.checking
   /// The key the client presented, once connected.
@@ -148,6 +156,23 @@ nonisolated final class RelaySession: @unchecked Sendable {
     self.onFinished = onFinished
     let (inputs, input) = AsyncStream.makeStream(of: RelayInput.self)
     self.input = input
+    self.orderedControl = OrderedControlDispatcher(
+      coalesceTrailing: { last, incoming in
+        if case .resize = last, case .resize = incoming {
+          last = incoming
+          return true
+        }
+        return false
+      },
+      handle: { action in
+        switch action {
+        case .resize(let display):
+          await onResize(display)
+        case .control(let request, let reply):
+          await onControl(request, reply)
+        }
+      }
+    )
     Task {
       for await item in inputs { await onInput(item) }
     }
@@ -383,7 +408,10 @@ nonisolated final class RelaySession: @unchecked Sendable {
     }
     switch request {
     case .resizeDisplay(let display):
-      Task { [onResize] in await onResize(display) }
+      orderedControl.enqueue(.resize(display))
+    case .takeControl:
+      let reply = Reply(control: { [weak self] in self?.send($0) }, blob: { [weak self] in self?.send($0) })
+      orderedControl.enqueue(.control(request, reply))
     case .requestKeyframe:
       streamer?.requestKeyframe()
     case .setMaxBitrate(let bitrate):
@@ -396,15 +424,16 @@ nonisolated final class RelaySession: @unchecked Sendable {
       if deliveryMode != nil || muteHostAudio != nil {
         supportsAudioConfigV2 = true
       }
-      if let applied = streamer?.setAudioConfig(
+      _ = streamer?.setAudioConfig(
         profile: profile,
         bitrate: bitrate,
         deliveryMode: deliveryMode,
         muteHostAudio: muteHostAudio,
-        includeExtendedDiagnostics: supportsAudioConfigV2
-      ) {
-        sendControl(.audioConfigApplied(config: applied))
-      }
+        includeExtendedDiagnostics: supportsAudioConfigV2,
+        onApplied: { [self] applied in
+          sendControl(.audioConfigApplied(config: applied))
+        }
+      )
     case .setMaxFPS(let fps):
       streamer?.setMaxFrameRate(fps)
     case .setScale(let scale):
@@ -416,7 +445,7 @@ nonisolated final class RelaySession: @unchecked Sendable {
     case .setDesktopMode:
       supportsDesktopModeResponses = true
       let reply = Reply(control: { [weak self] in self?.send($0) }, blob: { [weak self] in self?.send($0) })
-      Task { [onControl] in await onControl(request, reply) }
+      orderedControl.enqueue(.control(request, reply))
     case .setClipboardImage, .fileTransferStart, .fileTransferFinish, .fileTransferCancel:
       onTransferControl(request)
     case .text(let text):
@@ -843,6 +872,7 @@ nonisolated final class RelaySession: @unchecked Sendable {
     stopped = true
     audioStopped.withLock { $0 = true }
     input.finish()
+    orderedControl.stop()
     pairingTask = nil
     // An attempt at the code given up halfway uses its code up like a wrong one.
     if case .passkey(_, let round, _, _) = admission {

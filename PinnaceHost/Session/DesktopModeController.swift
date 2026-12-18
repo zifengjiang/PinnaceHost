@@ -75,6 +75,7 @@ final class DesktopModeController {
   private var pendingActions: [QueuedAction] = []
   private var isProcessing = false
   private var isTearingDown = false
+  private var abortedFullDesktopTransition = false
   private var teardownWaiters: [CheckedContinuation<Void, Never>] = []
 
   init(hooks: Hooks, allowHardwareMirroring: Bool = DesktopModeController.defaultAllowHardwareMirroring) {
@@ -142,7 +143,7 @@ final class DesktopModeController {
       }
     }
 
-    let wasFullDesktop = mode == .fullDesktop || backend != .singleApp
+    let wasFullDesktop = mode == .fullDesktop || backend != .singleApp || abortedFullDesktopTransition
     hooks.releasePointerButtons()
     hooks.cancelWindowSettlerTarget()
     hooks.setStageWindowsFullDesktop(false)
@@ -159,6 +160,7 @@ final class DesktopModeController {
     activeCaptureDisplayID = nil
     activeDisplaySize = nil
     preFullDesktopGeometry = nil
+    abortedFullDesktopTransition = false
     isTearingDown = false
     return wasFullDesktop || restored
   }
@@ -237,6 +239,10 @@ final class DesktopModeController {
     hooks.cancelWindowSettlerTarget()
     hooks.setStageWindowsFullDesktop(true)
     await hooks.restoreSingleAppWindows(stage.fullBounds)
+    guard !isTearingDown else {
+      abortedFullDesktopTransition = true
+      return
+    }
 
     if !allowHardwareMirroring {
       if let fallback = hooks.fallbackMainDisplay(), fallback.id != stage.id {
@@ -246,30 +252,49 @@ final class DesktopModeController {
         backend = .fullDesktopMainDisplayFallback(displayID: fallback.id)
         activeCaptureDisplayID = fallback.id
         activeDisplaySize = captureSize
-      } else if let configured = await hooks.configureVirtualDisplay(.fullDesktop, targetGeometry) {
-        log.notice("No physical main display available; entering fullDesktop headlessly on virtual display \(configured.id)")
-        mode = .fullDesktop
-        backend = .fullDesktopVirtualHeadless(displayID: configured.id)
-        activeCaptureDisplayID = configured.id
-        activeDisplaySize = configured.geometry
       } else {
-        hooks.setStageWindowsFullDesktop(false)
-        mode = .singleApp
-        backend = .singleApp
-        activeCaptureDisplayID = stage.id
-        activeDisplaySize = stage.geometry
-        hooks.applyPrivacyAndDockPolicy()
-        hooks.broadcastDesktopMode(.singleApp, stage.geometry)
-        return
+        let configured = await hooks.configureVirtualDisplay(.fullDesktop, targetGeometry)
+        guard !isTearingDown else {
+          abortedFullDesktopTransition = true
+          return
+        }
+        if let configured {
+          log.notice("No physical main display available; entering fullDesktop headlessly on virtual display \(configured.id)")
+          mode = .fullDesktop
+          backend = .fullDesktopVirtualHeadless(displayID: configured.id)
+          activeCaptureDisplayID = configured.id
+          activeDisplaySize = configured.geometry
+        } else {
+          hooks.setStageWindowsFullDesktop(false)
+          mode = .singleApp
+          backend = .singleApp
+          activeCaptureDisplayID = stage.id
+          activeDisplaySize = stage.geometry
+          hooks.applyPrivacyAndDockPolicy()
+          hooks.broadcastDesktopMode(.singleApp, stage.geometry)
+          return
+        }
       }
     } else {
-      guard let configured = await hooks.configureVirtualDisplay(.fullDesktop, targetGeometry) else {
+      let configured = await hooks.configureVirtualDisplay(.fullDesktop, targetGeometry)
+      guard !isTearingDown else {
+        abortedFullDesktopTransition = true
+        return
+      }
+      guard let configured else {
         hooks.setStageWindowsFullDesktop(false)
         hooks.applyPrivacyAndDockPolicy()
         return
       }
 
       let mirrorOutcome = await hooks.mirrorPhysicalDisplays(configured.id)
+      if isTearingDown {
+        abortedFullDesktopTransition = true
+        if case .mirrored = mirrorOutcome {
+          backend = .fullDesktopVirtualMirror(displayID: configured.id)
+        }
+        return
+      }
       switch mirrorOutcome {
       case .mirrored:
         mode = .fullDesktop
@@ -286,6 +311,10 @@ final class DesktopModeController {
       case .failed(let reason):
         log.error("Tier 1 virtual mirror failed (\(reason, privacy: .public)); trying Tier 2 main display fallback")
         _ = await hooks.configureVirtualDisplay(.singleApp, preFullDesktopGeometry ?? stage.geometry)
+        guard !isTearingDown else {
+          abortedFullDesktopTransition = true
+          return
+        }
         if let fallback = hooks.fallbackMainDisplay() {
           let captureSize = Self.aspectPreservingCaptureSize(native: fallback.size, requested: targetGeometry)
           mode = .fullDesktop
@@ -328,6 +357,7 @@ final class DesktopModeController {
 
     if case .fullDesktopVirtualMirror = backend {
       _ = await hooks.restoreMirror(stage?.id)
+      guard !isTearingDown else { return }
     }
 
     let restoreSize = requestedDisplay ?? preFullDesktopGeometry ?? stage?.geometry
@@ -344,6 +374,7 @@ final class DesktopModeController {
     } else {
       stage
     }
+    guard !isTearingDown else { return }
     mode = .singleApp
     backend = .singleApp
     activeCaptureDisplayID = restoredStage?.id ?? stage?.id
@@ -374,16 +405,17 @@ final class DesktopModeController {
       guard hooks.currentVirtualStage() != nil else { return }
       hooks.cancelWindowSettlerTarget()
       hooks.onStageWillResize()
-      guard let updated = await hooks.configureVirtualDisplay(.singleApp, geometry) else { return }
+      guard let updated = await hooks.configureVirtualDisplay(.singleApp, geometry), !isTearingDown else { return }
       activeCaptureDisplayID = updated.id
       activeDisplaySize = updated.geometry
       await hooks.onStageResized()
+      guard !isTearingDown else { return }
       hooks.resizeStreamers(updated.geometry)
       hooks.updateWindowSettler(updated.id, updated.menuBarHeight, hooks.currentStageWindowID())
       hooks.followFocus()
 
     case .fullDesktopVirtualMirror, .fullDesktopVirtualHeadless:
-      guard let updated = await hooks.configureVirtualDisplay(.fullDesktop, geometry) else { return }
+      guard let updated = await hooks.configureVirtualDisplay(.fullDesktop, geometry), !isTearingDown else { return }
       activeCaptureDisplayID = updated.id
       activeDisplaySize = updated.geometry
       hooks.applyPrivacyAndDockPolicy()

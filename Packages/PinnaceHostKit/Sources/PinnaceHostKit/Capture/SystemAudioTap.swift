@@ -104,12 +104,28 @@ public enum SystemAudioTapTopology {
   }
 }
 
+/// Abstract audio-tap handle allowing `ScreenStreamer` startup/stop races to be unit-tested deterministically
+/// without opening a real Core Audio process tap.
+public protocol SystemAudioTapping: AnyObject, Sendable {
+  func start() throws
+  func stop()
+  func setMuteHostAudio(_ mute: Bool)
+  func setDeliveryMode(_ mode: AudioDeliveryMode)
+  func currentDiagnostics(deliveryMode overrideMode: AudioDeliveryMode?) -> AudioCaptureDiagnostics
+}
+
+public extension SystemAudioTapping {
+  func currentDiagnostics() -> AudioCaptureDiagnostics {
+    currentDiagnostics(deliveryMode: nil)
+  }
+}
+
 /// The Mac's sound as it plays, read by a Core Audio process tap inside a tap-only private aggregate device.
 ///
 /// Defaults to muted-on-Mac (`CATapMutedWhenTapped`: local speakers are muted while the client receives full audio)
 /// and supports live switching to unmuted loopback (`CATapUnmuted`, Mac speakers and client play simultaneously) via
 /// `kAudioTapPropertyDescription` without dropping audio.
-public final class SystemAudioTap: @unchecked Sendable {
+public final class SystemAudioTap: SystemAudioTapping, @unchecked Sendable {
   private let queue: DispatchQueue
   private let queueKey = DispatchSpecificKey<UInt8>()
   private let onBuffer: @Sendable (AVAudioPCMBuffer, UInt64) -> Void

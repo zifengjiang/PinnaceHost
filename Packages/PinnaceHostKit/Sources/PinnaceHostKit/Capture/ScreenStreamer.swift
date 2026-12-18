@@ -4,9 +4,44 @@ import Foundation
 import os
 import PinnaceProtocol
 @preconcurrency import ScreenCaptureKit
+import Synchronization
 import VideoToolbox
 
 private let log = Logger.host("ScreenStreamer")
+
+/// Abstract capture-stream session allowing deterministic startup/stop race tests without a live `SCStream`.
+public protocol CaptureStreamSession: AnyObject, Sendable {
+  var scStream: SCStream? { get }
+  func startCapture() async throws
+  func stopCapture(_ completionHandler: (@Sendable ((any Error)?) -> Void)?)
+  func updateConfiguration(_ config: SCStreamConfiguration) async throws
+}
+
+private final class LiveSCStreamSession: CaptureStreamSession, @unchecked Sendable {
+  let rawStream: SCStream
+
+  var scStream: SCStream? { rawStream }
+
+  init(_ stream: SCStream) {
+    self.rawStream = stream
+  }
+
+  func startCapture() async throws {
+    try await rawStream.startCapture()
+  }
+
+  func stopCapture(_ completionHandler: (@Sendable ((any Error)?) -> Void)?) {
+    if let completionHandler {
+      rawStream.stopCapture(completionHandler: completionHandler)
+    } else {
+      rawStream.stopCapture { _ in }
+    }
+  }
+
+  func updateConfiguration(_ config: SCStreamConfiguration) async throws {
+    try await rawStream.updateConfiguration(config)
+  }
+}
 
 /// Streams one display to a phone: captures it with ScreenCaptureKit, without the pointer, encodes it as low-latency
 /// HEVC, and follows the network with the bitrate.
@@ -40,6 +75,33 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     }
   }
 
+  /// Optional testability seams for injecting controlled display-discovery, audio-tap, and capture-stream lifecycles.
+  public struct StartupHooks: Sendable {
+    public var prepareDisplay: @Sendable (_ displayID: CGDirectDisplayID, _ desktopMode: DesktopMode) async throws -> Void
+    public var makeAudioTap: @Sendable (
+      _ queue: DispatchQueue,
+      _ muteHostAudio: Bool,
+      _ deliveryMode: AudioDeliveryMode,
+      _ onBuffer: @escaping @Sendable (AVAudioPCMBuffer, UInt64) -> Void
+    ) -> any SystemAudioTapping
+    public var makeStream: @Sendable () throws -> any CaptureStreamSession
+
+    public init(
+      prepareDisplay: @escaping @Sendable (_ displayID: CGDirectDisplayID, _ desktopMode: DesktopMode) async throws -> Void,
+      makeAudioTap: @escaping @Sendable (
+        _ queue: DispatchQueue,
+        _ muteHostAudio: Bool,
+        _ deliveryMode: AudioDeliveryMode,
+        _ onBuffer: @escaping @Sendable (AVAudioPCMBuffer, UInt64) -> Void
+      ) -> any SystemAudioTapping,
+      makeStream: @escaping @Sendable () throws -> any CaptureStreamSession
+    ) {
+      self.prepareDisplay = prepareDisplay
+      self.makeAudioTap = makeAudioTap
+      self.makeStream = makeStream
+    }
+  }
+
   private static let minimumBitrate = 400_000
   private static let startBitrate = 20_000_000
   private static let fastStartBitrate = 40_000_000
@@ -54,11 +116,13 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
   private var menuBarHeight: Int
   private var desktopMode: DesktopMode
   private let queue: DispatchQueue
+  private let queueKey = DispatchSpecificKey<UInt8>()
   private let send: @Sendable (RelayChannel, Data) -> Void
   private let onQuality: (StreamQuality) -> Void
   /// Video bytes the session has yet to hand to the network.
   private let backlog: () -> Int
-  private var stream: SCStream?
+  private let startupHooks: StartupHooks?
+  private var stream: (any CaptureStreamSession)?
   /// Whether `start()` succeeded in starting audio & capture loop.
   private var hasStarted = false
   /// Monotonic capture target generation to discard stale async capture restarts.
@@ -93,7 +157,7 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
   /// The Mac's sound, tapped for as long as the stream runs. Defaults to muted on the Mac (`muteHostAudio = true`,
   /// `CATapMutedWhenTapped`) so local speakers stay silent while the client plays audio, unless the client explicitly
   /// sets `muteHostAudio: false` to enable simultaneous Mac speaker playback.
-  private var systemAudio: SystemAudioTap?
+  private var systemAudio: (any SystemAudioTapping)?
   private var muteHostAudio: Bool
   private var activeDeliveryMode: AudioDeliveryMode = .lowLatency
   private var audioExtendedDiagnosticsEnabled: Bool = false
@@ -169,7 +233,8 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     backlog: @escaping () -> Int,
     baseSizeOverride: DisplaySize? = nil,
     audioPathHint: @escaping @Sendable () -> AudioPathHint = { .lanDirect },
-    muteHostAudio: Bool = SystemAudioTapTopology.defaultMuteHostAudio
+    muteHostAudio: Bool = SystemAudioTapTopology.defaultMuteHostAudio,
+    startupHooks: StartupHooks? = nil
   ) {
     self.displayID = displayID
     self.menuBarHeight = menuBarHeight
@@ -180,6 +245,7 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     self.baseSizeOverride = baseSizeOverride
     self.audioPathHint = audioPathHint
     self.muteHostAudio = muteHostAudio
+    self.startupHooks = startupHooks
     self.fitsContent = fitsContent
     self.fullChromaAllowed = fullChromaAllowed
     self.highDynamicRange = highDynamicRange
@@ -196,6 +262,7 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     let start = Self.initialBitrate(for: maxBitrate)
     quality = StreamQuality(bitrate: start, fps: 30, fullChroma: false, scale: 1, hdr: highDynamicRange)
     super.init()
+    queue.setSpecific(key: queueKey, value: 1)
     let initial = ladder(for: start)
     ladderScale = initial.tierScale
     quality = initial.quality
@@ -217,59 +284,141 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     }
     guard !snapshot.stopped else { return }
 
-    let shared = try await shareableDisplay(for: snapshot.displayID, desktopMode: snapshot.desktopMode)
-    // Made before the capture, so a tap that fails stops the start, and one that is freed with the start restores state.
-    let pipeline = self.audioPipeline
-    let (initialMute, initialMode) = await withCheckedContinuation { continuation in
-      queue.async { [self] in
-        continuation.resume(returning: (muteHostAudio, activeDeliveryMode))
-      }
-    }
-    let tap = SystemAudioTap(
-      queue: pipeline.queue,
-      muteHostAudio: initialMute,
-      deliveryMode: initialMode
-    ) { buffer, capturedAtUs in
-      pipeline.ingest(buffer, capturedAtUs: capturedAtUs)
-    }
-    try tap.start()
-    let filter = Self.makeContentFilter(display: shared.display, in: shared.content, desktopMode: snapshot.desktopMode)
-    let stream = SCStream(filter: filter, configuration: snapshot.config, delegate: self)
-    try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-    try await stream.startCapture()
-    queue.async { [self] in
-      // The phone went while the capture started: nothing else would stop it, and the Mac would go on recording.
-      guard !isStopped else {
-        tap.stop()
-        audioPipeline.stop()
-        return stream.stopCapture { _ in }
-      }
-      hasStarted = true
-      systemAudio = tap
-      if muteHostAudio != initialMute {
-        tap.setMuteHostAudio(muteHostAudio)
-      }
-      if activeDeliveryMode != initialMode {
-        tap.setDeliveryMode(activeDeliveryMode)
-      }
-      onQuality(quality)
-      let timer = DispatchSource.makeTimerSource(queue: queue)
-      timer.schedule(deadline: .now() + .milliseconds(8), repeating: .milliseconds(8))
-      timer.setEventHandler { [weak self] in self?.tick() }
-      self.timer = timer
-      wake()
-      if captureGeneration != snapshot.gen {
-        stream.stopCapture { _ in }
-        restartStream()
+    let liveShared: (content: SCShareableContent, display: SCDisplay)?
+    if let startupHooks {
+      try await startupHooks.prepareDisplay(snapshot.displayID, snapshot.desktopMode)
+      liveShared = nil
+    } else {
+      guard let shared = try await shareableDisplay(for: snapshot.displayID, desktopMode: snapshot.desktopMode) else {
         return
       }
-      self.stream = stream
-      if needsReconfigure { reconfigure() }
+      liveShared = shared
     }
+
+    // Atomically check `!isStopped`, start `tap`, and register `self.systemAudio` on `queue` so a concurrent `stop()`
+    // can never miss an in-flight `tap.start()` and leave the host Mac muted.
+    let startedTap: (tap: any SystemAudioTapping, initialMute: Bool, initialMode: AudioDeliveryMode)? =
+      try await withCheckedThrowingContinuation { continuation in
+        queue.async { [self] in
+          guard !isStopped else {
+            continuation.resume(returning: nil)
+            return
+          }
+          let pipeline = self.audioPipeline
+          let initialMute = self.muteHostAudio
+          let initialMode = self.activeDeliveryMode
+          let onBuffer: @Sendable (AVAudioPCMBuffer, UInt64) -> Void = { buffer, capturedAtUs in
+            pipeline.ingest(buffer, capturedAtUs: capturedAtUs)
+          }
+          let tap: any SystemAudioTapping = if let startupHooks {
+            startupHooks.makeAudioTap(pipeline.queue, initialMute, initialMode, onBuffer)
+          } else {
+            SystemAudioTap(
+              queue: pipeline.queue,
+              muteHostAudio: initialMute,
+              deliveryMode: initialMode,
+              onBuffer: onBuffer
+            )
+          }
+          do {
+            try tap.start()
+          } catch {
+            tap.stop()
+            continuation.resume(throwing: error)
+            return
+          }
+          self.systemAudio = tap
+          continuation.resume(returning: (tap, initialMute, initialMode))
+        }
+      }
+    guard let startedTap else { return }
+
+    let tap = startedTap.tap
+    let initialMute = startedTap.initialMute
+    let initialMode = startedTap.initialMode
+
+    let stream: any CaptureStreamSession
+    do {
+      if let startupHooks {
+        stream = try startupHooks.makeStream()
+      } else {
+        guard let shared = liveShared else { throw StreamerError.displayNotShareable }
+        let filter = Self.makeContentFilter(display: shared.display, in: shared.content, desktopMode: snapshot.desktopMode)
+        let scStream = SCStream(filter: filter, configuration: snapshot.config, delegate: self)
+        try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+        stream = LiveSCStreamSession(scStream)
+      }
+      try await stream.startCapture()
+    } catch {
+      await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+        queue.async { [self] in
+          if self.systemAudio === tap {
+            self.systemAudio = nil
+            tap.stop()
+          }
+          if isStopped {
+            audioPipeline.stop()
+          }
+          done.resume()
+        }
+      }
+      throw error
+    }
+
+    let didFinishStart = await withCheckedContinuation { (done: CheckedContinuation<Bool, Never>) in
+      queue.async { [self] in
+        // The phone went while the capture started: nothing else would stop it, and the Mac would go on recording.
+        guard !isStopped else {
+          if self.systemAudio === tap {
+            self.systemAudio = nil
+            tap.stop()
+          }
+          audioPipeline.stop()
+          stream.stopCapture { _ in }
+          done.resume(returning: false)
+          return
+        }
+        hasStarted = true
+        if muteHostAudio != initialMute {
+          tap.setMuteHostAudio(muteHostAudio)
+        }
+        if activeDeliveryMode != initialMode {
+          tap.setDeliveryMode(activeDeliveryMode)
+        }
+        onQuality(quality)
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(8), repeating: .milliseconds(8))
+        timer.setEventHandler { [weak self] in self?.tick() }
+        self.timer = timer
+        wake()
+        if captureGeneration != snapshot.gen {
+          stream.stopCapture { _ in }
+          restartStream()
+          done.resume(returning: true)
+          return
+        }
+        self.stream = stream
+        if needsReconfigure { reconfigure() }
+        done.resume(returning: true)
+      }
+    }
+    guard didFinishStart else { return }
     log.info("Capturing display \(snapshot.displayID) at \(snapshot.baseSize.width)x\(snapshot.baseSize.height) (requested \(snapshot.requestedSize.width)x\(snapshot.requestedSize.height), mode \(String(describing: snapshot.desktopMode)))")
   }
 
   public func stop() {
+    let runStop = { [self] in
+      stopOnQueue()
+    }
+    if DispatchQueue.getSpecific(key: queueKey) != nil {
+      runStop()
+    } else {
+      queue.sync(execute: runStop)
+    }
+  }
+
+  private func stopOnQueue() {
+    guard !isStopped else { return }
     isStopped = true
     captureGeneration &+= 1
     // A suspended source can't be let go of.
@@ -416,7 +565,8 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     bitrate: Int?,
     deliveryMode: AudioDeliveryMode? = nil,
     muteHostAudio: Bool? = nil,
-    includeExtendedDiagnostics: Bool = false
+    includeExtendedDiagnostics: Bool = false,
+    onApplied: (@Sendable (AudioStreamConfig) -> Void)? = nil
   ) -> AudioStreamConfig {
     let hint = audioPathHint()
     let currentBase = audioPipeline.currentConfig
@@ -454,6 +604,7 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     systemAudio?.setMuteHostAudio(targetMute)
     self.muteHostAudio = targetMute
 
+    let notified = Mutex(false)
     let appliedBase: AudioStreamConfig
     if isMuteOnlySwitch {
       appliedBase = currentBase
@@ -463,12 +614,21 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
         profile: profile,
         bitrate: bitrate,
         pathHint: hint,
-        deliveryMode: targetMode
+        deliveryMode: targetMode,
+        beforePacerResume: { [self] configured in
+          self.activeDeliveryMode = configured.profile == .legacyAACELD ? .lowLatency : targetMode
+          let enriched = self.enrichAudioConfig(configured)
+          onApplied?(enriched)
+          notified.withLock { $0 = true }
+        }
       )
     }
     self.activeDeliveryMode = appliedBase.profile == .legacyAACELD ? .lowLatency : targetMode
 
     let enriched = enrichAudioConfig(appliedBase)
+    if !notified.withLock({ $0 }) {
+      onApplied?(enriched)
+    }
     log.notice(
       "Audio config applied: profile=\(enriched.profile.rawValue) codec=\(enriched.codec.rawValue) mode=\(self.activeDeliveryMode.rawValue) muteMac=\(targetMute) frameMs=\(enriched.frameDurationMs) bitrate=\(enriched.bitrate) gen=\(enriched.generation) muteOnly=\(isMuteOnlySwitch) hint=\(String(describing: hint), privacy: .public)"
     )
@@ -558,7 +718,7 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
   // MARK: SCStreamOutput
 
   public func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
-    guard !isStopped, stream === self.stream else { return }
+    guard !isStopped, stream === self.stream?.scStream else { return }
     switch type {
     case .screen:
       let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
@@ -578,7 +738,7 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
 
   public func stream(_ stream: SCStream, didStopWithError error: any Error) {
     log.error("Capture stopped: \(error.localizedDescription, privacy: .public)")
-    guard !isStopped, stream === self.stream, recoveryAttempts < 3 else { return }
+    guard !isStopped, stream === self.stream?.scStream, recoveryAttempts < 3 else { return }
     recoveryAttempts += 1
     let gen = captureGeneration
     queue.asyncAfter(deadline: .now() + .milliseconds(200)) { [weak self] in
@@ -804,10 +964,14 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
   private func shareableDisplay(
     for targetDisplayID: CGDirectDisplayID,
     desktopMode: DesktopMode
-  ) async throws -> (content: SCShareableContent, display: SCDisplay) {
+  ) async throws -> (content: SCShareableContent, display: SCDisplay)? {
     var shared: (content: SCShareableContent, display: SCDisplay)?
     let onScreenOnly = desktopMode == .singleApp
     for _ in 0..<20 where shared == nil {
+      let stopped = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+        queue.async { [self] in continuation.resume(returning: isStopped) }
+      }
+      if stopped { return nil }
       let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: onScreenOnly)
       shared = content.displays.first { $0.displayID == targetDisplayID }.map { (content, $0) }
       if shared == nil { try await Task.sleep(for: .milliseconds(100)) }
@@ -858,17 +1022,24 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     Task { [weak self] in
       guard let self else { return }
       do {
-        let shared = try await shareableDisplay(for: targetDisplayID, desktopMode: targetMode)
+        guard let shared = try await shareableDisplay(for: targetDisplayID, desktopMode: targetMode) else { return }
+        let shouldContinue = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+          queue.async { [self] in
+            continuation.resume(returning: !isStopped && captureGeneration == gen)
+          }
+        }
+        guard shouldContinue else { return }
         let filter = Self.makeContentFilter(display: shared.display, in: shared.content, desktopMode: targetMode)
         let newStream = SCStream(filter: filter, configuration: config, delegate: self)
         try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-        try await newStream.startCapture()
+        let wrapped = LiveSCStreamSession(newStream)
+        try await wrapped.startCapture()
         queue.async { [self] in
           guard !isStopped, captureGeneration == gen else {
-            newStream.stopCapture { _ in }
+            wrapped.stopCapture { _ in }
             return
           }
-          self.stream = newStream
+          self.stream = wrapped
           needsKeyframe = true
           if needsReconfigure { reconfigure() }
           wake()

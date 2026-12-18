@@ -117,7 +117,8 @@ public final class AudioPipeline: @unchecked Sendable {
     profile: AudioProfile,
     bitrate: Int?,
     pathHint: AudioPathHint,
-    deliveryMode: AudioDeliveryMode = .lowLatency
+    deliveryMode: AudioDeliveryMode = .lowLatency,
+    beforePacerResume: (@Sendable (AudioStreamConfig) -> Void)? = nil
   ) -> AudioStreamConfig {
     queue.sync {
       guard !isStopped else { return engine.config }
@@ -127,7 +128,8 @@ public final class AudioPipeline: @unchecked Sendable {
       default:
         profile
       }
-      let nextGeneration = generation &+ 1
+      let wrapped = generation &+ 1
+      let nextGeneration: UInt8 = wrapped == 0 ? 1 : wrapped
       guard let nextEngine = AudioCodecEngine(
         profile: resolved,
         requestedBitrate: bitrate,
@@ -149,6 +151,8 @@ public final class AudioPipeline: @unchecked Sendable {
       audioLog.notice(
         "Audio profile configured: profile=\(nextEngine.config.profile.rawValue) codec=\(nextEngine.config.codec.rawValue) mode=\(nextEngine.deliveryMode.rawValue) frameMs=\(nextEngine.config.frameDurationMs) bitrate=\(nextEngine.config.bitrate) gen=\(nextGeneration)"
       )
+
+      beforePacerResume?(nextEngine.config)
 
       if isEnabled, bufferedFrames >= nextEngine.frameSamples, !isPacerActive {
         armPacerLocked(initialDelayNs: 0)
@@ -423,8 +427,9 @@ public final class AudioPipeline: @unchecked Sendable {
       )
       sequence &+= 1
       emitPacketLocked(packet.encode())
-    } else {
-      emitPacketLocked(Data())
+    } else if engine.config.profile == .legacyAACELD {
+      // Legacy unframed empty Data() silence marker is strictly restricted to legacy AAC-ELD datagram mode.
+      send(Data())
     }
   }
 
