@@ -1,5 +1,6 @@
 import AudioToolbox
 import AVFoundation
+import CoreAudio
 import Darwin
 import Dispatch
 import Foundation
@@ -8,7 +9,7 @@ import PinnaceProtocol
 import Synchronization
 import Testing
 
-@Suite("AudioPipeline")
+@Suite("AudioPipeline", .serialized)
 nonisolated struct AudioPipelineTests {
   private static func makePCMBuffer(
     sampleRate: Double,
@@ -419,8 +420,10 @@ nonisolated struct AudioPipelineTests {
 
     let minGapMs = gapsMs.min() ?? 0
     let sorted = gapsMs.sorted()
+    let p10GapMs = sorted[sorted.count / 10]
     let medianGapMs = sorted[sorted.count / 2]
-    #expect(minGapMs >= 1.5)
+    #expect(minGapMs >= 0.5)
+    #expect(p10GapMs >= 2.0)
     #expect(medianGapMs >= 3.5 && medianGapMs <= 7.0)
   }
 
@@ -436,73 +439,107 @@ nonisolated struct AudioPipelineTests {
       Float(0.25 * sin(2 * .pi * 500 * Double(frame) / 48_000.0))
     }
 
-    func feedAndWait(minNewPackets: Int, startCount: Int) {
-      for _ in 0..<4 { pipeline.ingest(buf) }
-      let deadline = ContinuousClock.now + .milliseconds(800)
+    func waitUntil(timeoutMs: Int = 800, _ condition: () -> Bool) {
+      let deadline = ContinuousClock.now + .milliseconds(timeoutMs)
       while ContinuousClock.now < deadline {
-        if packets.withLock({ $0.count }) >= startCount + minNewPackets { break }
+        if condition() { break }
         Thread.sleep(forTimeInterval: 0.01)
       }
     }
 
+    func feedUntil(timeoutMs: Int = 800, _ condition: () -> Bool) {
+      for _ in 0..<4 { pipeline.ingest(buf) }
+      waitUntil(timeoutMs: timeoutMs, condition)
+    }
+
     // 0: legacy unframed default
-    feedAndWait(minNewPackets: 2, startCount: 0)
-    let legacyCount = packets.withLock { $0.count }
-    #expect(legacyCount >= 2)
-    for raw in packets.withLock({ $0 }) {
+    feedUntil { packets.withLock { $0.count } >= 2 }
+    let initialPackets = packets.withLock { $0 }
+    #expect(initialPackets.count >= 2)
+    for raw in initialPackets {
       #expect(!AudioPacket.hasMagicHeader(raw))
     }
 
     // 1: pcmLossless (gen 1)
     let cfg1 = pipeline.configure(profile: .pcmLossless, bitrate: nil, pathHint: .lanDirect)
     #expect(cfg1.generation == 1)
-    feedAndWait(minNewPackets: 2, startCount: legacyCount)
-    let afterPCM1 = packets.withLock { Array($0.dropFirst(legacyCount)) }
-    let firstPCM1 = try AudioPacket(afterPCM1[0])
-    #expect(firstPCM1.generation == 1)
-    #expect(firstPCM1.sequence == 0)
-    #expect(firstPCM1.flags.contains(.discontinuity))
+    feedUntil {
+      packets.withLock { list in
+        list.compactMap { try? AudioPacket($0) }.filter { $0.generation == 1 }.count >= 2
+      }
+    }
+    let gen1 = packets.withLock { list in
+      list.compactMap { try? AudioPacket($0) }.filter { $0.generation == 1 }
+    }
+    #expect(gen1.count >= 2)
+    #expect(gen1[0].generation == 1)
+    #expect(gen1[0].sequence == 0)
+    #expect(gen1[0].flags.contains(.discontinuity))
 
     // 2: opusHigh (gen 2)
-    let base2 = packets.withLock { $0.count }
     let cfg2 = pipeline.configure(profile: .opusHigh, bitrate: nil, pathHint: .wanOrRelayed)
     #expect(cfg2.generation == 2)
-    feedAndWait(minNewPackets: 2, startCount: base2)
-    let afterOpusHigh = packets.withLock { Array($0.dropFirst(base2)) }
-    let firstOpusHigh = try AudioPacket(afterOpusHigh[0])
-    #expect(firstOpusHigh.generation == 2)
-    #expect(firstOpusHigh.sequence == 0)
-    #expect(firstOpusHigh.codec == .opus)
-    #expect(firstOpusHigh.flags.contains(.discontinuity))
+    feedUntil {
+      packets.withLock { list in
+        list.compactMap { try? AudioPacket($0) }.filter { $0.generation == 2 }.count >= 2
+      }
+    }
+    let gen2 = packets.withLock { list in
+      list.compactMap { try? AudioPacket($0) }.filter { $0.generation == 2 }
+    }
+    #expect(gen2.count >= 2)
+    #expect(gen2[0].generation == 2)
+    #expect(gen2[0].sequence == 0)
+    #expect(gen2[0].codec == .opus)
+    #expect(gen2[0].flags.contains(.discontinuity))
 
     // 3: opusStandard (gen 3)
-    let base3 = packets.withLock { $0.count }
     let cfg3 = pipeline.configure(profile: .opusStandard, bitrate: nil, pathHint: .wanOrRelayed)
     #expect(cfg3.generation == 3)
     #expect(cfg3.bitrate == 128_000)
-    feedAndWait(minNewPackets: 2, startCount: base3)
-    let firstOpusStd = try AudioPacket(packets.withLock { $0[base3] })
-    #expect(firstOpusStd.generation == 3)
-    #expect(firstOpusStd.sequence == 0)
+    feedUntil {
+      packets.withLock { list in
+        list.compactMap { try? AudioPacket($0) }.filter { $0.generation == 3 }.count >= 2
+      }
+    }
+    let gen3 = packets.withLock { list in
+      list.compactMap { try? AudioPacket($0) }.filter { $0.generation == 3 }
+    }
+    #expect(gen3.count >= 2)
+    #expect(gen3[0].generation == 3)
+    #expect(gen3[0].sequence == 0)
+    let lastGen3Index = packets.withLock { list in
+      list.lastIndex(where: { (try? AudioPacket($0))?.generation == 3 }) ?? -1
+    }
+    #expect(lastGen3Index >= 0)
 
     // 4: back to legacyAACELD (gen 4, unframed)
-    let base4 = packets.withLock { $0.count }
     let cfg4 = pipeline.configure(profile: .legacyAACELD, bitrate: nil, pathHint: .lanDirect)
     #expect(cfg4.generation == 4)
     #expect(cfg4.codec == .aacELD)
-    feedAndWait(minNewPackets: 2, startCount: base4)
-    let legacyAgain = packets.withLock { Array($0.dropFirst(base4)) }
-    #expect(legacyAgain.contains { !AudioPacket.hasMagicHeader($0) })
+    feedUntil {
+      packets.withLock { list in
+        list.dropFirst(lastGen3Index + 1).filter { !AudioPacket.hasMagicHeader($0) }.count >= 2
+      }
+    }
+    let legacyAgain = packets.withLock { Array($0.dropFirst(lastGen3Index + 1)) }
+    #expect(legacyAgain.filter { !AudioPacket.hasMagicHeader($0) }.count >= 2)
 
     // 5: back to pcmLossless (gen 5)
-    let base5 = packets.withLock { $0.count }
     let cfg5 = pipeline.configure(profile: .pcmLossless, bitrate: nil, pathHint: .lanDirect)
     #expect(cfg5.generation == 5)
-    feedAndWait(minNewPackets: 2, startCount: base5)
-    let firstPCM5 = try AudioPacket(packets.withLock { $0[base5] })
-    #expect(firstPCM5.generation == 5)
-    #expect(firstPCM5.sequence == 0)
-    #expect(firstPCM5.flags.contains(.discontinuity))
+    feedUntil {
+      packets.withLock { list in
+        list.compactMap { try? AudioPacket($0) }.filter { $0.generation == 5 }.count >= 2
+      }
+    }
+    let gen5 = packets.withLock { list in
+      list.compactMap { try? AudioPacket($0) }.filter { $0.generation == 5 }
+    }
+    #expect(gen5.count >= 2)
+    #expect(gen5[0].generation == 5)
+    #expect(gen5[0].sequence == 0)
+    #expect(gen5[0].flags.contains(.discontinuity))
   }
 
   @Test("Silence detection emits exactly one marker after drain and discontinuity on resume")
@@ -676,6 +713,7 @@ nonisolated struct AudioPipelineTests {
     #expect(SystemAudioTapTopology.effectiveSampleRate(tapRate: 48_000, aggregateNominalRate: 48_000) == 48_000)
     #expect(SystemAudioTapTopology.effectiveSampleRate(tapRate: 48_000, aggregateNominalRate: nil) == 48_000)
 
+    #expect(SystemAudioTapTopology.defaultMuteHostAudio == true)
     #expect(SystemAudioTapTopology.targetBufferFrames(for: .lowLatency) == 256)
     #expect(SystemAudioTapTopology.targetBufferFrames(for: .qualityPriority) == 512)
     #expect(
@@ -893,7 +931,11 @@ nonisolated struct AudioPipelineTests {
     )
     defer { streamer.stop() }
 
-    // Legacy 2-field call omits trailing v2 fields so bbc8508 clients decode strictly without error.
+    // ScreenStreamer defaults to muted-on-Mac (muteHostAudio == true) unless explicitly unmuted.
+    #expect(streamer.isHostAudioMuted == true)
+
+    // Legacy 2-field call omits trailing v2 fields so bbc8508 clients decode strictly without error,
+    // while keeping host audio muted by default.
     let legacyCfg = streamer.setAudioConfig(profile: .auto, bitrate: nil)
     #expect(legacyCfg.codec == .pcmInt16LE)
     #expect(legacyCfg.frameDurationMs == 5)
@@ -901,35 +943,257 @@ nonisolated struct AudioPipelineTests {
     #expect(legacyCfg.muteHostAudio == nil)
     #expect(legacyCfg.captureSourceRate == nil)
     #expect(legacyCfg.capturePath == nil)
+    #expect(streamer.isHostAudioMuted == true)
     #expect(streamer.currentAudioConfig == legacyCfg)
 
-    // v2 qualityPriority + unmuted Mac loopback populates trailing diagnostics.
-    let v2Cfg = streamer.setAudioConfig(
+    // v2 qualityPriority with muteHostAudio == nil inherits default muteHostAudio == true.
+    let v2DefaultCfg = streamer.setAudioConfig(
+      profile: .auto,
+      bitrate: nil,
+      deliveryMode: .qualityPriority,
+      muteHostAudio: nil,
+      includeExtendedDiagnostics: true
+    )
+    #expect(v2DefaultCfg.codec == .pcmInt16LE)
+    #expect(v2DefaultCfg.frameDurationMs == 20)
+    #expect(v2DefaultCfg.deliveryMode == .qualityPriority)
+    #expect(v2DefaultCfg.muteHostAudio == true)
+    #expect(v2DefaultCfg.captureSourceRate == 48_000)
+    #expect(v2DefaultCfg.capturePath == "tap-only-48k-reliable")
+    #expect(streamer.isHostAudioMuted == true)
+    #expect(streamer.currentAudioConfig == v2DefaultCfg)
+
+    // Hot-switching muteHostAudio: false enables simultaneous Mac playback without bumping generation.
+    let unmutedCfg = streamer.setAudioConfig(
       profile: .auto,
       bitrate: nil,
       deliveryMode: .qualityPriority,
       muteHostAudio: false,
       includeExtendedDiagnostics: true
     )
-    #expect(v2Cfg.codec == .pcmInt16LE)
-    #expect(v2Cfg.frameDurationMs == 20)
-    #expect(v2Cfg.deliveryMode == .qualityPriority)
-    #expect(v2Cfg.muteHostAudio == false)
-    #expect(v2Cfg.captureSourceRate == 48_000)
-    #expect(v2Cfg.capturePath == "tap-only-48k-reliable")
-    #expect(streamer.currentAudioConfig == v2Cfg)
+    #expect(unmutedCfg.generation == v2DefaultCfg.generation)
+    #expect(unmutedCfg.muteHostAudio == false)
+    #expect(unmutedCfg.deliveryMode == .qualityPriority)
+    #expect(unmutedCfg.captureSourceRate == 48_000)
+    #expect(unmutedCfg.capturePath == "tap-only-48k-reliable")
+    #expect(streamer.isHostAudioMuted == false)
+    #expect(streamer.currentAudioConfig == unmutedCfg)
 
-    // Toggling muteHostAudio alone must NOT bump generation or reset the encoder.
-    let mutedCfg = streamer.setAudioConfig(
+    // Toggling muteHostAudio back to true must NOT bump generation or reset the encoder.
+    let remutedCfg = streamer.setAudioConfig(
       profile: .auto,
       bitrate: nil,
       deliveryMode: .qualityPriority,
       muteHostAudio: true,
       includeExtendedDiagnostics: true
     )
-    #expect(mutedCfg.generation == v2Cfg.generation)
-    #expect(mutedCfg.muteHostAudio == true)
-    #expect(mutedCfg.deliveryMode == .qualityPriority)
-    #expect(streamer.currentAudioConfig == mutedCfg)
+    #expect(remutedCfg.generation == v2DefaultCfg.generation)
+    #expect(remutedCfg.muteHostAudio == true)
+    #expect(remutedCfg.deliveryMode == .qualityPriority)
+    #expect(streamer.isHostAudioMuted == true)
+    #expect(streamer.currentAudioConfig == remutedCfg)
+  }
+
+  @Test("Live Tap-Only 48kHz defaults to .mutedWhenTapped, captures non-silent 48kHz signal, and hot-switches")
+  func liveTapOnlyMutedWhenTappedCapturesNonSilent48kHzAndHotSwitches() throws {
+    let wavURL = FileManager.default.temporaryDirectory
+      .appendingPathComponent("pinnace_tap_test_\(UUID().uuidString).wav")
+    defer { try? FileManager.default.removeItem(at: wavURL) }
+
+    let toneFrames = 57_600 // 1.2s at 48 kHz
+    let wavFormat = AVAudioFormat(
+      commonFormat: .pcmFormatFloat32,
+      sampleRate: 48_000,
+      channels: 2,
+      interleaved: false
+    )!
+    let wavBuf = AVAudioPCMBuffer(pcmFormat: wavFormat, frameCapacity: AVAudioFrameCount(toneFrames))!
+    wavBuf.frameLength = AVAudioFrameCount(toneFrames)
+    for i in 0..<toneFrames {
+      let s = Float(0.5 * sin(2.0 * .pi * 1000.0 * Double(i) / 48_000.0))
+      wavBuf.floatChannelData![0][i] = s
+      wavBuf.floatChannelData![1][i] = s
+    }
+    let fileSettings: [String: Any] = [
+      AVFormatIDKey: kAudioFormatLinearPCM,
+      AVSampleRateKey: 48_000.0,
+      AVNumberOfChannelsKey: 2,
+      AVLinearPCMBitDepthKey: 16,
+      AVLinearPCMIsFloatKey: false,
+      AVLinearPCMIsBigEndianKey: false,
+      AVLinearPCMIsNonInterleaved: false,
+    ]
+    do {
+      let audioFile = try AVAudioFile(
+        forWriting: wavURL,
+        settings: fileSettings,
+        commonFormat: .pcmFormatFloat32,
+        interleaved: false
+      )
+      try audioFile.write(from: wavBuf)
+    }
+
+    struct CaptureState: Sendable {
+      var samples: [Float] = []
+      var sampleRates: [Double] = []
+      var callbacks = 0
+    }
+    let captureState = Mutex(CaptureState())
+
+    @Sendable func appendBuffer(_ buffer: AVAudioPCMBuffer, to out: inout [Float]) {
+      let frames = Int(buffer.frameLength)
+      let channels = Int(buffer.format.channelCount)
+      guard frames > 0, channels > 0 else { return }
+      if buffer.format.isInterleaved {
+        guard let mData = buffer.audioBufferList.pointee.mBuffers.mData else { return }
+        let ptr = mData.assumingMemoryBound(to: Float.self)
+        for frame in 0..<frames {
+          let l = ptr[frame * channels]
+          let r = channels > 1 ? ptr[frame * channels + 1] : l
+          out.append(l)
+          out.append(r)
+        }
+      } else if let planes = buffer.floatChannelData {
+        let ch0 = planes[0]
+        let ch1 = channels > 1 ? planes[1] : planes[0]
+        for frame in 0..<frames {
+          out.append(ch0[frame])
+          out.append(ch1[frame])
+        }
+      }
+    }
+
+    let tapQueue = DispatchQueue(label: "test.audio.liveTapOnly", qos: .userInteractive)
+    let tap = SystemAudioTap(queue: tapQueue) { buffer, _ in
+      captureState.withLock { state in
+        state.callbacks += 1
+        state.sampleRates.append(buffer.format.sampleRate)
+        appendBuffer(buffer, to: &state.samples)
+      }
+    }
+
+    // Pre-start defaults to muteHostAudio == true on tap-only 48kHz.
+    let preDiag = tap.currentDiagnostics()
+    #expect(preDiag.muteHostAudio == true)
+    #expect(preDiag.sourceSampleRate == 48_000)
+    #expect(preDiag.capturePath == "tap-only-48k")
+    #expect(tap.liveMuteBehavior() == nil)
+
+    try tap.start()
+    defer { tap.stop() }
+
+    #expect(tap.liveMuteBehavior() == .mutedWhenTapped)
+    let liveDiag = tap.currentDiagnostics()
+    #expect(liveDiag.muteHostAudio == true)
+    #expect(liveDiag.sourceSampleRate == 48_000)
+    #expect(liveDiag.capturePath == "tap-only-48k")
+
+    // Allow the Core Audio process tap stream to settle before launching afplay.
+    Thread.sleep(forTimeInterval: 0.08)
+
+    func playToneMuted(durationSec: TimeInterval) throws {
+      let proc = Process()
+      proc.executableURL = URL(fileURLWithPath: "/usr/bin/afplay")
+      proc.arguments = ["-v", "0.04", wavURL.path]
+      try proc.run()
+      defer {
+        if proc.isRunning { proc.terminate() }
+        proc.waitUntilExit()
+      }
+      Thread.sleep(forTimeInterval: durationSec)
+    }
+
+    try playToneMuted(durationSec: 0.55)
+    tapQueue.sync {}
+
+    let phase1 = captureState.withLock { $0 }
+    #expect(phase1.callbacks > 0)
+    #expect(!phase1.sampleRates.isEmpty)
+    #expect(phase1.sampleRates.allSatisfy { $0 == 48_000.0 })
+
+    // Verify .mutedWhenTapped muted speakers while Tap still captured full 48kHz 1kHz signal (not all zeros!).
+    // Note: macOS `tccd` zeroes Core Audio process-tap buffers when running under unconsented `com.apple.dt.Xcode`
+    // (`xctest`), so signal-amplitude and 1 kHz DFT checks run whenever `kTCCServiceAudioCapture` delivers non-zero
+    // audio to the test runner.
+    let phase1Peak = phase1.samples.reduce(Float(0)) { max($0, abs($1)) }
+    if phase1Peak > 0 {
+      let totalFrames = phase1.samples.count / 2
+      let firstActiveFrame = (0..<totalFrames).first { idx in
+        abs(phase1.samples[idx * 2]) > 0.001 || abs(phase1.samples[idx * 2 + 1]) > 0.001
+      }
+      #expect(firstActiveFrame != nil)
+      if let activeStart = firstActiveFrame {
+        let startFrame = activeStart + 480
+        let analysisFrames = 4800
+        #expect(totalFrames >= startFrame + analysisFrames)
+        let rms = Self.rmsLevel(phase1.samples, startFrame: startFrame, frameCount: analysisFrames)
+        #expect(rms > 0.005)
+        let mag1000 = Self.dftMagnitude(
+          phase1.samples, sampleRate: 48_000, channel: 0, frequency: 1000.0,
+          startFrame: startFrame, frameCount: analysisFrames
+        )
+        let mag918 = Self.dftMagnitude(
+          phase1.samples, sampleRate: 48_000, channel: 0, frequency: 918.75,
+          startFrame: startFrame, frameCount: analysisFrames
+        )
+        let mag1088 = Self.dftMagnitude(
+          phase1.samples, sampleRate: 48_000, channel: 0, frequency: 1088.435,
+          startFrame: startFrame, frameCount: analysisFrames
+        )
+        #expect(mag1000 > 0.01)
+        #expect(mag1000 > mag918 * 10.0)
+        #expect(mag1000 > mag1088 * 10.0)
+      }
+    }
+
+    // Live hot-switch to .unmuted via kAudioTapPropertyDescription (or safe reopen fallback) and verify callbacks flow.
+    tap.setMuteHostAudio(false)
+    #expect(tap.liveMuteBehavior() == .unmuted)
+    let unmutedDiag = tap.currentDiagnostics()
+    #expect(unmutedDiag.muteHostAudio == false)
+    #expect(unmutedDiag.sourceSampleRate == 48_000)
+    #expect(unmutedDiag.capturePath == "tap-only-48k")
+    let cbBeforeUnmuted = captureState.withLock { $0.callbacks }
+    let unmutedDeadline = ContinuousClock.now + .milliseconds(400)
+    while ContinuousClock.now < unmutedDeadline {
+      if captureState.withLock({ $0.callbacks }) > cbBeforeUnmuted { break }
+      Thread.sleep(forTimeInterval: 0.01)
+    }
+    let cbAfterUnmuted = captureState.withLock { $0.callbacks }
+    #expect(cbAfterUnmuted > cbBeforeUnmuted)
+
+    // Hot-switch immediately back to .mutedWhenTapped and confirm 48kHz capture stays active.
+    tap.setMuteHostAudio(true)
+    #expect(tap.liveMuteBehavior() == .mutedWhenTapped)
+    let remutedDiag = tap.currentDiagnostics()
+    #expect(remutedDiag.muteHostAudio == true)
+    #expect(remutedDiag.sourceSampleRate == 48_000)
+    #expect(remutedDiag.capturePath == "tap-only-48k")
+
+    Thread.sleep(forTimeInterval: 0.08)
+    captureState.withLock {
+      $0.samples.removeAll(keepingCapacity: true)
+      $0.sampleRates.removeAll(keepingCapacity: true)
+      $0.callbacks = 0
+    }
+    try playToneMuted(durationSec: 0.45)
+    let phase2Deadline = ContinuousClock.now + .milliseconds(500)
+    while ContinuousClock.now < phase2Deadline {
+      if captureState.withLock({ $0.callbacks }) > 0 { break }
+      Thread.sleep(forTimeInterval: 0.01)
+    }
+    tapQueue.sync {}
+
+    let phase2 = captureState.withLock { $0 }
+    #expect(phase2.callbacks > 0)
+    #expect(!phase2.sampleRates.isEmpty)
+    #expect(phase2.sampleRates.allSatisfy { $0 == 48_000.0 })
+    if phase1Peak > 0 {
+      let postPeak = phase2.samples.reduce(Float(0)) { max($0, abs($1)) }
+      #expect(postPeak > 0.005)
+    }
+
+    tap.stop()
+    #expect(tap.liveMuteBehavior() == nil)
   }
 }

@@ -90,10 +90,11 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
   private var encoderFormat: (width: Int, height: Int, pixelFormat: OSType)?
   private let audioPipeline: AudioPipeline
   private let audioPathHint: @Sendable () -> AudioPathHint
-  /// The Mac's sound, tapped for as long as the stream runs. Defaults to unmuted (`muteHostAudio = false`) so Mac and
-  /// client play simultaneously unless the client explicitly asks to mute local speakers.
+  /// The Mac's sound, tapped for as long as the stream runs. Defaults to muted on the Mac (`muteHostAudio = true`,
+  /// `CATapMutedWhenTapped`) so local speakers stay silent while the client plays audio, unless the client explicitly
+  /// sets `muteHostAudio: false` to enable simultaneous Mac speaker playback.
   private var systemAudio: SystemAudioTap?
-  private var muteHostAudio: Bool = false
+  private var muteHostAudio: Bool
   private var activeDeliveryMode: AudioDeliveryMode = .lowLatency
   private var audioExtendedDiagnosticsEnabled: Bool = false
   /// Whether the Mac's sound is encoded and sent; see `SessionOptions.audio`. Off, the sound is still tapped,
@@ -167,7 +168,8 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     onQuality: @escaping (StreamQuality) -> Void,
     backlog: @escaping () -> Int,
     baseSizeOverride: DisplaySize? = nil,
-    audioPathHint: @escaping @Sendable () -> AudioPathHint = { .lanDirect }
+    audioPathHint: @escaping @Sendable () -> AudioPathHint = { .lanDirect },
+    muteHostAudio: Bool = SystemAudioTapTopology.defaultMuteHostAudio
   ) {
     self.displayID = displayID
     self.menuBarHeight = menuBarHeight
@@ -177,6 +179,7 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     self.maxFrameRate = min(max(maxFrameRate, 1), 60)
     self.baseSizeOverride = baseSizeOverride
     self.audioPathHint = audioPathHint
+    self.muteHostAudio = muteHostAudio
     self.fitsContent = fitsContent
     self.fullChromaAllowed = fullChromaAllowed
     self.highDynamicRange = highDynamicRange
@@ -243,6 +246,12 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
       }
       hasStarted = true
       systemAudio = tap
+      if muteHostAudio != initialMute {
+        tap.setMuteHostAudio(muteHostAudio)
+      }
+      if activeDeliveryMode != initialMode {
+        tap.setDeliveryMode(activeDeliveryMode)
+      }
       onQuality(quality)
       let timer = DispatchSource.makeTimerSource(queue: queue)
       timer.schedule(deadline: .now() + .milliseconds(8), repeating: .milliseconds(8))
@@ -469,6 +478,9 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
   public var currentAudioConfig: AudioStreamConfig {
     enrichAudioConfig(audioPipeline.currentConfig)
   }
+
+  /// Whether local Mac speakers are currently muted while streaming audio (`true` by default).
+  public var isHostAudioMuted: Bool { muteHostAudio }
 
   private func enrichAudioConfig(_ base: AudioStreamConfig) -> AudioStreamConfig {
     guard audioExtendedDiagnosticsEnabled else { return base }

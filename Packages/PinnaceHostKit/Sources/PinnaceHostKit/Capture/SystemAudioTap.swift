@@ -26,6 +26,10 @@ public struct AudioCaptureDiagnostics: Equatable, Sendable {
 /// Pure topology & sample-rate helpers for `SystemAudioTap`, separated so unit tests can verify Core Audio setup
 /// invariants without opening a live hardware tap.
 public enum SystemAudioTapTopology {
+  /// Default Mac speaker mute policy for tapped sessions (`CATapMutedWhenTapped`): mute local Mac speakers while
+  /// streaming full-level audio to the client.
+  public static let defaultMuteHostAudio: Bool = true
+
   /// Tap-only private aggregate device: attaches NO output sub-device and disables Core Audio's sub-tap drift SRC,
   /// so the tap runs natively at 48,000 Hz even when the Mac's built-in speakers are set to 44,100 Hz.
   public static func makeTapOnlyAggregateDescription(
@@ -102,9 +106,10 @@ public enum SystemAudioTapTopology {
 
 /// The Mac's sound as it plays, read by a Core Audio process tap inside a tap-only private aggregate device.
 ///
-/// Supports live switching between unmuted loopback (`CATapUnmuted`, Mac speakers and client play simultaneously)
-/// and muted-on-Mac (`CATapMutedWhenTapped`) via `kAudioTapPropertyDescription` without dropping audio.
-final class SystemAudioTap: @unchecked Sendable {
+/// Defaults to muted-on-Mac (`CATapMutedWhenTapped`: local speakers are muted while the client receives full audio)
+/// and supports live switching to unmuted loopback (`CATapUnmuted`, Mac speakers and client play simultaneously) via
+/// `kAudioTapPropertyDescription` without dropping audio.
+public final class SystemAudioTap: @unchecked Sendable {
   private let queue: DispatchQueue
   private let queueKey = DispatchSpecificKey<UInt8>()
   private let onBuffer: @Sendable (AVAudioPCMBuffer, UInt64) -> Void
@@ -127,9 +132,9 @@ final class SystemAudioTap: @unchecked Sendable {
     mElement: kAudioObjectPropertyElementMain
   )
 
-  init(
+  public init(
     queue: DispatchQueue,
-    muteHostAudio: Bool = false,
+    muteHostAudio: Bool = SystemAudioTapTopology.defaultMuteHostAudio,
     deliveryMode: AudioDeliveryMode = .lowLatency,
     onBuffer: @escaping @Sendable (AVAudioPCMBuffer, UInt64) -> Void
   ) {
@@ -153,7 +158,7 @@ final class SystemAudioTap: @unchecked Sendable {
   /// Also covers a `start` that failed part way, which would otherwise leave the Mac muted.
   deinit { stop() }
 
-  func currentDiagnostics(deliveryMode overrideMode: AudioDeliveryMode? = nil) -> AudioCaptureDiagnostics {
+  public func currentDiagnostics(deliveryMode overrideMode: AudioDeliveryMode? = nil) -> AudioCaptureDiagnostics {
     diagnosticsBox.withLock { diag in
       var copy = diag
       if let overrideMode {
@@ -168,7 +173,7 @@ final class SystemAudioTap: @unchecked Sendable {
   }
 
   /// Creates the tap and starts reading the sound. Throws when the Mac refuses the tap.
-  func start() throws {
+  public func start() throws {
     try executeOnQueue {
       try openOnQueue()
       if !isTapOnly && listener == nil {
@@ -192,7 +197,7 @@ final class SystemAudioTap: @unchecked Sendable {
     }
   }
 
-  func stop() {
+  public func stop() {
     executeOnQueue {
       if let listener {
         var address = Self.defaultOutput
@@ -204,7 +209,7 @@ final class SystemAudioTap: @unchecked Sendable {
   }
 
   /// Updates Mac speaker mute behavior live via `kAudioTapPropertyDescription` (falling back to reopen if needed).
-  func setMuteHostAudio(_ mute: Bool) {
+  public func setMuteHostAudio(_ mute: Bool) {
     executeOnQueue {
       guard mute != muteHostAudio else { return }
       muteHostAudio = mute
@@ -239,7 +244,7 @@ final class SystemAudioTap: @unchecked Sendable {
   }
 
   /// Updates the hardware buffer quantum target on tap-only aggregates when switching delivery modes.
-  func setDeliveryMode(_ mode: AudioDeliveryMode) {
+  public func setDeliveryMode(_ mode: AudioDeliveryMode) {
     executeOnQueue {
       deliveryMode = mode
       if isTapOnly, aggregate != AudioObjectID(kAudioObjectUnknown) {
@@ -252,6 +257,27 @@ final class SystemAudioTap: @unchecked Sendable {
         }
       }
       publishDiagnosticsLocked()
+    }
+  }
+
+  /// Reads the active Core Audio process tap's live `CATapDescription.muteBehavior` directly from the HAL, or `nil`
+  /// when the tap is not running.
+  public func liveMuteBehavior() -> CATapMuteBehavior? {
+    executeOnQueue {
+      guard tap != AudioObjectID(kAudioObjectUnknown) else { return nil }
+      var address = AudioObjectPropertyAddress(
+        mSelector: kAudioTapPropertyDescription,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+      )
+      var copied: Unmanaged<CATapDescription>?
+      var size = UInt32(MemoryLayout<Unmanaged<CATapDescription>?>.size)
+      guard AudioObjectGetPropertyData(tap, &address, 0, nil, &size, &copied) == noErr,
+            let description = copied?.takeRetainedValue()
+      else {
+        return nil
+      }
+      return description.muteBehavior
     }
   }
 
