@@ -138,6 +138,10 @@ import Testing
     .requestHostFile(id: "host1"),
     .subscribeHostFiles,
     .fetchHostFeatures,
+    .subscribeAuthPrompts,
+    .authPromptRespond(id: "a1", approved: true, password: "pw"),
+    .restartManagedService(service: .orca),
+    .subscribeCursorShape,
   ]
   for request in requests {
     #expect(try decoder.decode(ControlRequest.self, from: encoder.encode(request)) == request)
@@ -203,6 +207,12 @@ import Testing
     .hostFiles(files: [FileTransferInfo(id: "host1", name: "b.txt", size: 10)]),
     .fileTransferStart(file: FileTransferInfo(id: "host1", name: "b.txt", size: 10)),
     .hostFeatures(features: [.launcher, .dynamicStreamControl, .richClipboard, .fileTransfer, .windowSettled, .clipboard]),
+    .hostFeatures(features: [.stylusPressure, .authApproval, .processRecovery, .cursorShape]),
+    .authPromptDetected(prompt: AuthPromptInfo(id: "a1", kind: .sudo, appName: "Terminal", bundleID: nil, reason: "sudo")),
+    .authPromptDismissed(id: "a1"),
+    .authPromptResult(id: "a1", ok: true, reason: nil),
+    .managedServiceRestarted(service: .pinnaceHostSelf, ok: true, message: "restarting"),
+    .cursorShape(shape: .pointingHand),
   ]
   for response in responses {
     #expect(try decoder.decode(ControlResponse.self, from: encoder.encode(response)) == response)
@@ -264,6 +274,8 @@ import Testing
     .scroll(x: 0.5, y: 0.5, dx: 0, dy: 0.5, phase: .momentumBegan),
     .magnify(x: 0.5, y: 0.5, amount: -0.5, phase: .ended),
     .key(keysym: Keysym.commandLeft, down: true),
+    .stylus(x: 0.25, y: 0.75, pressure: 0.5, tiltX: -0.25, tiltY: 0.25, buttons: PointerButtons.left.rawValue, phase: .move),
+    .stylus(x: 0.25, y: 0.75, pressure: 0, tiltX: 0, tiltY: 0, buttons: 0, phase: .exit),
   ]
   for event in events {
     #expect(try InputEvent(event.encode()) == event)
@@ -271,6 +283,13 @@ import Testing
 
   #expect(InputEvent.key(keysym: Keysym.commandLeft, down: true).encode() == Data([4, 0, 0, 0xFF, 0xEB, 1]))
   #expect(InputEvent.pointer(x: 0, y: 0, buttons: 0).encode() == Data([1, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+  let stylusEncoded = InputEvent.stylus(
+    x: 0.5, y: 0.25, pressure: 0.75, tiltX: -0.25, tiltY: 0.5, buttons: 1, phase: .down
+  ).encode()
+  #expect(stylusEncoded.count == 23)
+  #expect(stylusEncoded[0] == 5)
+  #expect(stylusEncoded[21] == 1)
+  #expect(stylusEncoded[22] == StylusPhase.down.rawValue)
   #expect(throws: WireError.malformed(.input)) {
     _ = try InputEvent(Data([9]))
   }
@@ -282,6 +301,19 @@ import Testing
   }
   #expect(throws: WireError.malformed(.input)) {
     _ = try InputEvent(Data([1, 0, 0, 0, 0, 0, 0, 0, 0, 0x08]))
+  }
+  #expect(throws: WireError.malformed(.input)) {
+    _ = try InputEvent(Data([5, 0, 0, 0]))
+  }
+  #expect(throws: WireError.malformed(.input)) {
+    var badButtons = stylusEncoded
+    badButtons[21] = 0x08
+    _ = try InputEvent(badButtons)
+  }
+  #expect(throws: WireError.malformed(.input)) {
+    var badPhase = stylusEncoded
+    badPhase[22] = 6
+    _ = try InputEvent(badPhase)
   }
 }
 
@@ -375,6 +407,10 @@ import Testing
   #expect(ControlRequest.requestHostFile(id: "f1").phases == [.session])
   #expect(ControlRequest.subscribeHostFiles.phases == [.session])
   #expect(ControlRequest.fetchHostFeatures.phases == [.session])
+  #expect(ControlRequest.subscribeAuthPrompts.phases == [.session])
+  #expect(ControlRequest.authPromptRespond(id: "a1", approved: true, password: nil).phases == [.session])
+  #expect(ControlRequest.restartManagedService(service: .orca).phases == [.session])
+  #expect(ControlRequest.subscribeCursorShape.phases == [.session])
 }
 
 @Test func videoPacketRoundTrip() throws {

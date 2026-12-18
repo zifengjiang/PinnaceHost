@@ -83,4 +83,36 @@ struct BindingTests {
     a2.close()
     c2.close()
   }
+
+  @Test func stylusInputFrameCrossesOverQuic() async throws {
+    let host = try Identity.generate()
+    let client = try Identity.generate()
+    let listener = try await Listener.bind(identity: host, port: 0)
+    defer { listener.close() }
+
+    async let accepting = listener.accept()
+    let connected = try await connect(identity: client, host: "localhost", port: listener.port(), hostKey: host.key())
+    let accepted = try await accepting
+    #expect(try await connected.recv().channel == .bottle)
+
+    accepted.admit()
+    accepted.enterSession()
+    connected.enterSession()
+
+    // 23-byte InputEvent.stylus payload: kind(1) + x,y,pressure,tiltX,tiltY(20) + buttons(1) + phase(1).
+    var payload = Data([0x05])
+    for value in [Float(0.5), Float(0.25), Float(0.75), Float(-0.25), Float(0.5)] {
+      var big = value.bitPattern.bigEndian
+      withUnsafeBytes(of: &big) { payload.append(contentsOf: $0) }
+    }
+    payload.append(contentsOf: [0x01, 0x02])
+    #expect(payload.count == 23)
+
+    let frame = Frame(channel: .input, payload: payload)
+    try await connected.send(frame: frame)
+    #expect(try await accepted.recv() == frame)
+
+    accepted.close()
+    connected.close()
+  }
 }

@@ -23,6 +23,27 @@ final class StagePointer {
     injector.move(to: at, pressed: buttons)
   }
 
+  func stylus(
+    x: Double,
+    y: Double,
+    pressure: Float,
+    tiltX: Float,
+    tiltY: Float,
+    buttons: UInt8,
+    phase: StylusPhase,
+    in area: CGRect,
+    avoiding titleBarButtons: [CGRect]
+  ) {
+    let at = location(x, y, in: area)
+    if phase == .hover || phase == .down {
+      let onButton = titleBarButtons.contains {
+        $0.offsetBy(dx: area.minX, dy: area.minY).insetBy(dx: -2, dy: -2).contains(at)
+      }
+      guard injector.isPressing || !onButton else { return }
+    }
+    injector.stylus(at: at, pressure: pressure, tiltX: tiltX, tiltY: tiltY, buttons: buttons, phase: phase)
+  }
+
   /// Moves the pointer to a global point with nothing held, as back to where it was before the sessions.
   func move(to point: CGPoint) {
     injector.move(to: point, pressed: 0)

@@ -54,6 +54,14 @@ public enum HostFeature: Int, Codable, Hashable, Sendable {
   case windowSettled
   /// Bidirectional text clipboard sync (`subscribeClipboard`, `fetchClipboard`, `setClipboard`, `clipboard`).
   case clipboard
+  /// Apple Pencil pressure & tilt injection (`InputEvent.stylus`).
+  case stylusPressure
+  /// macOS Touch ID / password prompt detection and Face ID-delegated approval (`subscribeAuthPrompts`, `authPromptRespond`).
+  case authApproval
+  /// Allowlisted managed service restart control (`restartManagedService`, `managedServiceRestarted`).
+  case processRecovery
+  /// Real-time macOS cursor shape sync (`subscribeCursorShape`, `cursorShape`).
+  case cursorShape
 
   /// The v0.1.4 baseline features safe to send inside `ControlResponse.hello` to official 0.1.1/0.1.4 clients.
   public static let baselineV1: [HostFeature] = [
@@ -82,6 +90,10 @@ public enum HostFeature: Int, Codable, Hashable, Sendable {
     case .fileTransfer: "fileTransfer"
     case .windowSettled: "windowSettled"
     case .clipboard: "clipboard"
+    case .stylusPressure: "stylusPressure"
+    case .authApproval: "authApproval"
+    case .processRecovery: "processRecovery"
+    case .cursorShape: "cursorShape"
     case .launcher, .menuBar, .touchBar, .textInput, .unlock, .audio, .camera: nil
     }
   }
@@ -93,6 +105,10 @@ public enum HostFeature: Int, Codable, Hashable, Sendable {
     case "fileTransfer": .fileTransfer
     case "windowSettled": .windowSettled
     case "clipboard": .clipboard
+    case "stylusPressure": .stylusPressure
+    case "authApproval": .authApproval
+    case "processRecovery": .processRecovery
+    case "cursorShape": .cursorShape
     default: nil
     }
   }

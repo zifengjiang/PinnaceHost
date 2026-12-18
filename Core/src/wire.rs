@@ -21,8 +21,8 @@ pub const MAX_CLIENT_CONTROL: usize = 256 << 10;
 pub const MAX_ADMISSION_CONTROL: usize = 4 << 10;
 pub const MAX_VIDEO_PART: usize = 64 << 10;
 pub const MAX_AUDIO: usize = 64 << 10;
-/// The longest input event, a scroll.
-pub const MAX_INPUT: usize = 18;
+/// The longest input event, a stylus event.
+pub const MAX_INPUT: usize = 23;
 pub const MAX_BOTTLE: usize = 256;
 /// On the stream carrier a video packet longer than this goes out in parts this long, so no other frame waits behind
 /// more than one of them.

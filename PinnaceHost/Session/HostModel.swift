@@ -59,6 +59,12 @@ final class HostModel {
   @ObservationIgnored private nonisolated let clipboardSync: ClipboardSync
   /// Streams bidirectional chunked file transfers between clients and `~/Downloads/Veil/`.
   @ObservationIgnored private nonisolated let fileTransfers: FileTransferManager
+  /// Detects macOS authentication prompts and handles Face ID-delegated approvals.
+  @ObservationIgnored private nonisolated let authPromptMonitor: AuthPromptMonitor
+  /// Performs strictly allowlisted managed service restarts (`Orca.app` / `PinnaceHost.app`).
+  @ObservationIgnored private nonisolated let managedServices: ManagedServiceController
+  /// Tracks `NSCursor.currentSystem` changes and emits deduplicated `cursorShape` updates.
+  @ObservationIgnored private nonisolated let cursorShapeMonitor: CursorShapeMonitor
   @ObservationIgnored private nonisolated let relayRouter = RelayRouter()
   /// The frontmost app's menu bar, Touch Bar and text input, for the phones.
   @ObservationIgnored private var frontApp: FrontAppFeed!
@@ -116,6 +122,13 @@ final class HostModel {
       onClipboardFilesChanged: { urls, sessions in fileTransfers.pushClipboardFiles(urls, to: sessions) }
     )
     windowSettler = WindowSettler { response, sessionID in
+      router.send(response, to: sessionID)
+    }
+    authPromptMonitor = AuthPromptMonitor { response, sessionID in
+      router.send(response, to: sessionID)
+    }
+    managedServices = ManagedServiceController()
+    cursorShapeMonitor = CursorShapeMonitor { response, sessionID in
       router.send(response, to: sessionID)
     }
     windows = StageWindows(
@@ -332,6 +345,8 @@ final class HostModel {
   func endSession(id: UUID) async {
     windowSettler.unsubscribe(session: id)
     clipboardSync.unsubscribe(session: id)
+    authPromptMonitor.unsubscribe(session: id)
+    cursorShapeMonitor.unsubscribe(session: id)
     fileTransfers.sessionEnded(sessionID: id)
     guard viewers.removeValue(forKey: id) != nil else {
       startingSessions.remove(id)
@@ -406,7 +421,7 @@ final class HostModel {
     switch request {
     // A Dock menu shows on the Mac as it is read, so only the operating phone opens one.
     case .leaveTextInput, .openApp, .showWindow, .closeWindow, .pressMenuItem, .pressTouchBarItem, .setTouchBarValue,
-      .unlock, .fetchDockMenu, .pressDockMenuItem:
+      .unlock, .fetchDockMenu, .pressDockMenuItem, .authPromptRespond, .restartManagedService:
       guard id == controller else { return }
     case .takeControl:
       return takeControl(for: id)
@@ -434,6 +449,10 @@ final class HostModel {
       return fileTransfers.requestHostFile(id: fileID, for: id)
     case .subscribeHostFiles:
       return clipboardSync.subscribeFiles(session: id)
+    case .subscribeAuthPrompts:
+      return authPromptMonitor.subscribe(session: id)
+    case .subscribeCursorShape:
+      return cursorShapeMonitor.subscribe(session: id)
     default:
       break
     }
@@ -492,6 +511,10 @@ final class HostModel {
       await frontApp.pressTouchBarItem(at: path, in: processIdentifier, reply: reply)
     case .setTouchBarValue(let processIdentifier, let path, let value):
       await frontApp.setTouchBarValue(value, at: path, in: processIdentifier, reply: reply)
+    case .authPromptRespond(let promptID, let approved, let password):
+      await authPromptMonitor.respond(id: promptID, approved: approved, password: password, reply: reply.control)
+    case .restartManagedService(let service):
+      await managedServices.restart(service, reply: reply.control)
     default:
       guard let response = await frontApp.menuResponse(to: request) else { return }
       reply(response)
@@ -505,6 +528,14 @@ final class HostModel {
     case .event(.pointer(let x, let y, let buttons)):
       guard let area = stage?.area else { return }
       pointer.move(x: x, y: y, buttons: buttons, in: area, avoiding: windows.titleBarButtons)
+      cursorShapeMonitor.pointerDidMove()
+    case .event(.stylus(let x, let y, let pressure, let tiltX, let tiltY, let buttons, let phase)):
+      guard let area = stage?.area else { return }
+      pointer.stylus(
+        x: x, y: y, pressure: pressure, tiltX: tiltX, tiltY: tiltY,
+        buttons: buttons, phase: phase, in: area, avoiding: windows.titleBarButtons
+      )
+      cursorShapeMonitor.pointerDidMove()
     case .event(.scroll(let x, let y, let dx, let dy, let phase)):
       guard let stage else { return }
       pointer.scroll(x: x, y: y, dx: dx, dy: dy, phase: phase, on: stage)
@@ -579,7 +610,10 @@ final class HostModel {
           locked: ScreenLock.isLocked ? await LocalMac.user() : nil
         )
       },
-      extendedFeatures: [.dynamicStreamControl, .richClipboard, .fileTransfer, .windowSettled, .clipboard],
+      extendedFeatures: [
+        .dynamicStreamControl, .richClipboard, .fileTransfer, .windowSettled, .clipboard,
+        .stylusPressure, .authApproval, .processRecovery, .cursorShape,
+      ],
       onBeginSession: { [weak self] id, options, role, key in
         guard let self else { throw CancellationError() }
         return try await self.beginSession(id: id, options: options, role: role, key: key)

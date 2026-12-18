@@ -288,10 +288,83 @@ private let studio: [UInt8] = [0x66, 0x53, 0x74, 0x75, 0x64, 0x69, 0x6F]
   }
 
   // Bottle extension probe/reply round-trips and ignores unknown future tokens.
-  let ext: [HostFeature] = [.dynamicStreamControl, .richClipboard, .fileTransfer, .windowSettled, .clipboard]
+  let ext: [HostFeature] = [
+    .dynamicStreamControl, .richClipboard, .fileTransfer, .windowSettled, .clipboard,
+    .stylusPressure, .authApproval, .processRecovery, .cursorShape,
+  ]
   let bottle = HostFeature.encodeExtensionBottle(ext)
-  #expect(bottle == "veil-ext/1:dynamicStreamControl,richClipboard,fileTransfer,windowSettled,clipboard")
+  #expect(bottle == "veil-ext/1:dynamicStreamControl,richClipboard,fileTransfer,windowSettled,clipboard,stylusPressure,authApproval,processRecovery,cursorShape")
+  #expect(bottle.utf8.count <= 256)
   #expect(HostFeature.decodeExtensionBottle(bottle) == ext)
   #expect(HostFeature.decodeExtensionBottle("veil-ext/1:dynamicStreamControl,futureFeatureB") == [.dynamicStreamControl])
   #expect(HostFeature.decodeExtensionBottle(Relay.bottleText) == nil)
+}
+
+@Test func batchBAuthRecoveryAndCursorVectors() throws {
+  // 45: subscribeAuthPrompts -> A1 18 2D A0
+  let subAuthBytes = Data([0xA1, 0x18, 0x2D, 0xA0])
+  #expect(try CBOREncoder().encode(ControlRequest.subscribeAuthPrompts) == subAuthBytes)
+  #expect(try ControlRequest.decode(subAuthBytes) == .subscribeAuthPrompts)
+  #expect(ControlRequest.subscribeAuthPrompts.phases == [.session])
+  #expect(throws: WireError.malformed(.control)) {
+    try ControlRequest.decode(Data([0xA1, 0x18, 0x2D, 0xA1, 0x00, 0xF5]))
+  }
+
+  // 46: authPromptRespond (with and without password)
+  let respondNoPass = ControlRequest.authPromptRespond(id: "a1", approved: false, password: nil)
+  let respondNoPassBytes = Data([0xA1, 0x18, 0x2E, 0xA2, 0x00, 0x62, 0x61, 0x31, 0x01, 0xF4])
+  #expect(try CBOREncoder().encode(respondNoPass) == respondNoPassBytes)
+  #expect(try ControlRequest.decode(respondNoPassBytes) == respondNoPass)
+  #expect(throws: WireError.malformed(.control)) {
+    try ControlRequest.decode(Data([0xA1, 0x18, 0x2E, 0xA3, 0x00, 0x62, 0x61, 0x31, 0x01, 0xF5, 0x02, 0xF6]))
+  }
+
+  // 47: restartManagedService -> A1 18 2F A1 00 00 / 01
+  let restartOrcaBytes = Data([0xA1, 0x18, 0x2F, 0xA1, 0x00, 0x00])
+  #expect(try CBOREncoder().encode(ControlRequest.restartManagedService(service: .orca)) == restartOrcaBytes)
+  #expect(try ControlRequest.decode(restartOrcaBytes) == .restartManagedService(service: .orca))
+  let restartSelfBytes = Data([0xA1, 0x18, 0x2F, 0xA1, 0x00, 0x01])
+  #expect(try CBOREncoder().encode(ControlRequest.restartManagedService(service: .pinnaceHostSelf)) == restartSelfBytes)
+  #expect(try ControlRequest.decode(restartSelfBytes) == .restartManagedService(service: .pinnaceHostSelf))
+
+  // 48: subscribeCursorShape -> A1 18 30 A0
+  let subCursorBytes = Data([0xA1, 0x18, 0x30, 0xA0])
+  #expect(try CBOREncoder().encode(ControlRequest.subscribeCursorShape) == subCursorBytes)
+  #expect(try ControlRequest.decode(subCursorBytes) == .subscribeCursorShape)
+  #expect(ControlRequest.subscribeCursorShape.phases == [.session])
+
+  // Responses 44..48 round-trip & exact wire checks
+  let prompt = AuthPromptInfo(
+    id: "auth_1", kind: .safariPasswords, appName: "Safari", bundleID: "com.apple.Safari", reason: nil
+  )
+  let detected = ControlResponse.authPromptDetected(prompt: prompt)
+  #expect(try ControlResponse.decode(CBOREncoder().encode(detected)) == detected)
+
+  let dismissedBytes = Data([0xA1, 0x18, 0x2D, 0xA1, 0x00, 0x62, 0x61, 0x31])
+  #expect(try CBOREncoder().encode(ControlResponse.authPromptDismissed(id: "a1")) == dismissedBytes)
+  #expect(try ControlResponse.decode(dismissedBytes) == .authPromptDismissed(id: "a1"))
+
+  let resultOkBytes = Data([0xA1, 0x18, 0x2E, 0xA2, 0x00, 0x62, 0x61, 0x31, 0x01, 0xF5])
+  #expect(try CBOREncoder().encode(ControlResponse.authPromptResult(id: "a1", ok: true, reason: nil)) == resultOkBytes)
+  #expect(try ControlResponse.decode(resultOkBytes) == .authPromptResult(id: "a1", ok: true, reason: nil))
+
+  let restartedBytes = Data([0xA1, 0x18, 0x2F, 0xA2, 0x00, 0x00, 0x01, 0xF5])
+  #expect(try CBOREncoder().encode(ControlResponse.managedServiceRestarted(service: .orca, ok: true, message: nil)) == restartedBytes)
+  #expect(try ControlResponse.decode(restartedBytes) == .managedServiceRestarted(service: .orca, ok: true, message: nil))
+
+  for (idx, shape) in [
+    CursorShape.arrow, .iBeam, .pointingHand, .openHand, .closedHand, .crosshair, .resizeLeftRight, .resizeUpDown,
+  ].enumerated() {
+    let bytes = Data([0xA1, 0x18, 0x30, 0xA1, 0x00, UInt8(idx)])
+    #expect(try CBOREncoder().encode(ControlResponse.cursorShape(shape: shape)) == bytes)
+    #expect(try ControlResponse.decode(bytes) == .cursorShape(shape: shape))
+  }
+
+  let featBytes = Data([0xA1, 0x18, 0x2B, 0xA1, 0x00, 0x84, 0x0C, 0x0D, 0x0E, 0x0F])
+  #expect(try CBOREncoder().encode(ControlResponse.hostFeatures(features: [
+    .stylusPressure, .authApproval, .processRecovery, .cursorShape,
+  ])) == featBytes)
+  #expect(try ControlResponse.decode(featBytes) == .hostFeatures(features: [
+    .stylusPressure, .authApproval, .processRecovery, .cursorShape,
+  ]))
 }

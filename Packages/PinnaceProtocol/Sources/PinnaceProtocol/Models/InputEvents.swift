@@ -27,6 +27,11 @@ public enum MagnifyPhase: UInt8, Hashable, Sendable {
   case began = 0, changed, ended
 }
 
+/// Where an Apple Pencil / stylus event falls in a stroke or hover lifecycle.
+public enum StylusPhase: UInt8, Hashable, Sendable {
+  case hover = 0, down, move, up, cancelled, exit
+}
+
 /// An input event, sent on the input channel as `[kind: u8][fields]` (`Host/Protocol/v1.md`, section 8). Places are
 /// fractions of the session's display: 0 at its top-left to 1 at its bottom-right.
 public enum InputEvent: Hashable, Sendable {
@@ -40,6 +45,8 @@ public enum InputEvent: Hashable, Sendable {
   case magnify(x: Double, y: Double, amount: Double, phase: MagnifyPhase)
   /// Presses or releases the key for an X11 keysym. Modifiers stay held until released.
   case key(keysym: UInt32, down: Bool)
+  /// Apple Pencil / tablet stylus input with normalized pressure (`0...1`) and tilt (`-1...1`).
+  case stylus(x: Double, y: Double, pressure: Float, tiltX: Float, tiltY: Float, buttons: UInt8, phase: StylusPhase)
 
   public func encode() -> Data {
     var payload = Data()
@@ -61,6 +68,15 @@ public enum InputEvent: Hashable, Sendable {
       payload.append(4)
       payload.appendBigEndian(keysym)
       payload.append(down ? 1 : 0)
+    case .stylus(let x, let y, let pressure, let tiltX, let tiltY, let buttons, let phase):
+      payload.append(5)
+      payload.appendBigEndian(Float(x).bitPattern)
+      payload.appendBigEndian(Float(y).bitPattern)
+      payload.appendBigEndian(pressure.bitPattern)
+      payload.appendBigEndian(tiltX.bitPattern)
+      payload.appendBigEndian(tiltY.bitPattern)
+      payload.append(buttons)
+      payload.append(phase.rawValue)
     }
     return payload
   }
@@ -98,6 +114,17 @@ public enum InputEvent: Hashable, Sendable {
       try reader.finish()
       guard down <= 1 else { throw .malformed(.input) }
       self = .key(keysym: keysym, down: down == 1)
+    case 5:
+      let x = try reader.float()
+      let y = try reader.float()
+      let pressure = Float(bitPattern: try reader.unsigned(UInt32.self))
+      let tiltX = Float(bitPattern: try reader.unsigned(UInt32.self))
+      let tiltY = Float(bitPattern: try reader.unsigned(UInt32.self))
+      let buttons = try reader.unsigned(UInt8.self)
+      let rawPhase = try reader.unsigned(UInt8.self)
+      try reader.finish()
+      guard buttons & ~0b111 == 0, let phase = StylusPhase(rawValue: rawPhase) else { throw .malformed(.input) }
+      self = .stylus(x: x, y: y, pressure: pressure, tiltX: tiltX, tiltY: tiltY, buttons: buttons, phase: phase)
     default:
       throw .malformed(.input)
     }

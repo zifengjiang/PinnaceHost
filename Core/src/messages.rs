@@ -131,6 +131,17 @@ pub enum Request {
     },
     SubscribeHostFiles {},
     FetchHostFeatures {},
+    SubscribeAuthPrompts {},
+    AuthPromptRespond {
+        id: String,
+        approved: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+    },
+    RestartManagedService {
+        service: ManagedServiceKind,
+    },
+    SubscribeCursorShape {},
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -280,6 +291,27 @@ pub enum Response {
     HostFeatures {
         features: Vec<Feature>,
     },
+    AuthPromptDetected {
+        prompt: AuthPromptInfo,
+    },
+    AuthPromptDismissed {
+        id: String,
+    },
+    AuthPromptResult {
+        id: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    ManagedServiceRestarted {
+        service: ManagedServiceKind,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    CursorShape {
+        shape: CursorShape,
+    },
 }
 
 impl Request {
@@ -400,6 +432,48 @@ pub enum Feature {
     FileTransfer,
     WindowSettled,
     Clipboard,
+    StylusPressure,
+    AuthApproval,
+    ProcessRecovery,
+    CursorShape,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AuthPromptKind {
+    TouchId,
+    Password,
+    SafariPasswords,
+    Sudo,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthPromptInfo {
+    pub id: String,
+    pub kind: AuthPromptKind,
+    pub app_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ManagedServiceKind {
+    Orca,
+    PinnaceHostSelf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CursorShape {
+    Arrow,
+    IBeam,
+    PointingHand,
+    OpenHand,
+    ClosedHand,
+    Crosshair,
+    ResizeLeftRight,
+    ResizeUpDown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -766,6 +840,12 @@ mod tests {
             Request::RequestHostFile { id: "host_1".into() },
             Request::SubscribeHostFiles {},
             Request::FetchHostFeatures {},
+            Request::SubscribeAuthPrompts {},
+            Request::AuthPromptRespond { id: "auth_1".into(), approved: true, password: Some("secret".into()) },
+            Request::AuthPromptRespond { id: "auth_1".into(), approved: false, password: None },
+            Request::RestartManagedService { service: ManagedServiceKind::Orca },
+            Request::RestartManagedService { service: ManagedServiceKind::PinnaceHostSelf },
+            Request::SubscribeCursorShape {},
         ]
     }
 
@@ -941,8 +1021,35 @@ mod tests {
                     Feature::FileTransfer,
                     Feature::WindowSettled,
                     Feature::Clipboard,
+                    Feature::StylusPressure,
+                    Feature::AuthApproval,
+                    Feature::ProcessRecovery,
+                    Feature::CursorShape,
                 ],
             },
+            Response::AuthPromptDetected {
+                prompt: AuthPromptInfo {
+                    id: "auth_1".into(),
+                    kind: AuthPromptKind::TouchId,
+                    app_name: "SecurityAgent".into(),
+                    bundle_id: Some("com.apple.SecurityAgent".into()),
+                    reason: Some("Install helper".into()),
+                },
+            },
+            Response::AuthPromptDismissed { id: "auth_1".into() },
+            Response::AuthPromptResult { id: "auth_1".into(), ok: true, reason: None },
+            Response::AuthPromptResult { id: "auth_1".into(), ok: false, reason: Some("wrong password".into()) },
+            Response::ManagedServiceRestarted {
+                service: ManagedServiceKind::Orca,
+                ok: true,
+                message: Some("restarted".into()),
+            },
+            Response::ManagedServiceRestarted {
+                service: ManagedServiceKind::PinnaceHostSelf,
+                ok: false,
+                message: None,
+            },
+            Response::CursorShape { shape: CursorShape::IBeam },
         ]
     }
 

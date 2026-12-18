@@ -54,8 +54,11 @@
 		0F0000000000000000000010 /* Exceptions for "PinnaceHost" folder in "PinnaceHostTests" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
+				Session/AuthPromptMonitor.swift,
 				Session/ClipboardSync.swift,
+				Session/CursorShapeMonitor.swift,
 				Session/FileTransferManager.swift,
+				Session/ManagedServiceController.swift,
 				Session/WindowSettler.swift,
 			);
 			target = 0F0000000000000000000001 /* PinnaceHostTests */;

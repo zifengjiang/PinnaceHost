@@ -64,10 +64,38 @@ impl TryFrom<u8> for MagnifyPhase {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum StylusPhase {
+    Hover = 0,
+    Down = 1,
+    Move = 2,
+    Up = 3,
+    Cancelled = 4,
+    Exit = 5,
+}
+
+impl TryFrom<u8> for StylusPhase {
+    type Error = Error;
+
+    fn try_from(value: u8) -> Result<Self, Error> {
+        match value {
+            0 => Ok(StylusPhase::Hover),
+            1 => Ok(StylusPhase::Down),
+            2 => Ok(StylusPhase::Move),
+            3 => Ok(StylusPhase::Up),
+            4 => Ok(StylusPhase::Cancelled),
+            5 => Ok(StylusPhase::Exit),
+            other => Err(Error::UnknownPhase(other)),
+        }
+    }
+}
+
 pub const POINTER: u8 = 0x01;
 pub const SCROLL: u8 = 0x02;
 pub const MAGNIFY: u8 = 0x03;
 pub const KEY: u8 = 0x04;
+pub const STYLUS: u8 = 0x05;
 
 /// Places are fractions of the session's display, 0 at its top-left to 1 at its bottom-right.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -78,6 +106,8 @@ pub enum InputEvent {
     Magnify { x: f32, y: f32, amount: f32, phase: MagnifyPhase },
     /// `keysym` is an X11 keysym.
     Key { keysym: u32, down: bool },
+    /// Apple Pencil / tablet stylus event with normalized pressure (`0..=1`) and tilt (`-1..=1`).
+    Stylus { x: f32, y: f32, pressure: f32, tilt_x: f32, tilt_y: f32, buttons: u8, phase: StylusPhase },
 }
 
 impl InputEvent {
@@ -97,6 +127,16 @@ impl InputEvent {
                 [&[MAGNIFY][..], &x.to_be_bytes(), &y.to_be_bytes(), &amount.to_be_bytes(), &[phase as u8]].concat()
             }
             InputEvent::Key { keysym, down } => [&[KEY][..], &keysym.to_be_bytes(), &[u8::from(down)]].concat(),
+            InputEvent::Stylus { x, y, pressure, tilt_x, tilt_y, buttons, phase } => [
+                &[STYLUS][..],
+                &x.to_be_bytes(),
+                &y.to_be_bytes(),
+                &pressure.to_be_bytes(),
+                &tilt_x.to_be_bytes(),
+                &tilt_y.to_be_bytes(),
+                &[buttons, phase as u8],
+            ]
+            .concat(),
         }
     }
 
@@ -137,6 +177,21 @@ impl InputEvent {
                     other => return Err(Error::BadDown(other)),
                 };
                 Ok(InputEvent::Key { keysym: u32::from_be_bytes([body[0], body[1], body[2], body[3]]), down })
+            }
+            STYLUS => {
+                let body = exact::<22>(kind, body)?;
+                if body[20] & !0b111 != 0 {
+                    return Err(Error::BadButtons(body[20]));
+                }
+                Ok(InputEvent::Stylus {
+                    x: f32_at(&body, 0),
+                    y: f32_at(&body, 4),
+                    pressure: f32_at(&body, 8),
+                    tilt_x: f32_at(&body, 12),
+                    tilt_y: f32_at(&body, 16),
+                    buttons: body[20],
+                    phase: StylusPhase::try_from(body[21])?,
+                })
             }
             other => Err(Error::UnknownKind(other)),
         }
@@ -181,10 +236,48 @@ mod tests {
             InputEvent::Magnify { x: 0.5, y: 0.5, amount: 0.02, phase: MagnifyPhase::Changed },
             InputEvent::Key { keysym: 0xFF0D, down: true },
             InputEvent::Key { keysym: 0x61, down: false },
+            InputEvent::Stylus {
+                x: 0.5,
+                y: 0.25,
+                pressure: 0.75,
+                tilt_x: -0.25,
+                tilt_y: 0.5,
+                buttons: 1,
+                phase: StylusPhase::Move,
+            },
+            InputEvent::Stylus {
+                x: 0.5,
+                y: 0.25,
+                pressure: 0.0,
+                tilt_x: 0.0,
+                tilt_y: 0.0,
+                buttons: 0,
+                phase: StylusPhase::Hover,
+            },
         ];
         for event in events {
             assert_eq!(InputEvent::decode(&event.encode()).unwrap(), event);
         }
+    }
+
+    #[test]
+    fn stylus_layout() {
+        let event = InputEvent::Stylus {
+            x: 0.5,
+            y: 0.25,
+            pressure: 0.75,
+            tilt_x: -0.25,
+            tilt_y: 0.5,
+            buttons: 0b001,
+            phase: StylusPhase::Move,
+        };
+        let bytes = event.encode();
+        assert_eq!(bytes.len(), 23);
+        assert_eq!(bytes[0], STYLUS);
+        assert_eq!(bytes[21], 0b001);
+        assert_eq!(bytes[22], StylusPhase::Move as u8);
+        assert_eq!(InputEvent::decode(&bytes).unwrap(), event);
+        assert_eq!(pointer_buttons(&bytes), None);
     }
 
     #[test]
@@ -196,15 +289,31 @@ mod tests {
     #[test]
     fn rejects_bad_payloads() {
         assert_eq!(InputEvent::decode(&[]), Err(Error::Empty));
-        assert_eq!(InputEvent::decode(&[0x05, 0]), Err(Error::UnknownKind(0x05)));
+        assert_eq!(InputEvent::decode(&[0x06, 0]), Err(Error::UnknownKind(0x06)));
         assert_eq!(InputEvent::decode(&[0x01, 0, 0]), Err(Error::Length { kind: 1, expected: 10, actual: 3 }));
         assert_eq!(InputEvent::decode(&[0x04, 0, 0, 0, 0, 0, 0]), Err(Error::Length { kind: 4, expected: 6, actual: 7 }));
+        assert_eq!(InputEvent::decode(&[0x05, 0, 0]), Err(Error::Length { kind: 5, expected: 23, actual: 3 }));
         let mut magnify = InputEvent::Magnify { x: 0.0, y: 0.0, amount: 1.0, phase: MagnifyPhase::Ended }.encode();
         magnify[13] = 3;
         assert_eq!(InputEvent::decode(&magnify), Err(Error::UnknownPhase(3)));
         let mut scroll = InputEvent::Scroll { x: 0.0, y: 0.0, dx: 0.0, dy: 0.0, phase: ScrollPhase::Ended }.encode();
         scroll[17] = 6;
         assert_eq!(InputEvent::decode(&scroll), Err(Error::UnknownPhase(6)));
+        let mut stylus = InputEvent::Stylus {
+            x: 0.0,
+            y: 0.0,
+            pressure: 0.0,
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            buttons: 0,
+            phase: StylusPhase::Exit,
+        }
+        .encode();
+        stylus[22] = 6;
+        assert_eq!(InputEvent::decode(&stylus), Err(Error::UnknownPhase(6)));
+        stylus[22] = 0;
+        stylus[21] = 0x08;
+        assert_eq!(InputEvent::decode(&stylus), Err(Error::BadButtons(0x08)));
     }
 
     #[test]

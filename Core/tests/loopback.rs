@@ -356,3 +356,35 @@ async fn connect_falls_back_to_the_stream_carrier_when_only_tcp_answers() {
     assert_eq!(connected.address(), address);
     assert_eq!(accepted.unwrap().peer_key(), client.key());
 }
+
+#[tokio::test]
+async fn stylus_input_events_cross_reliably_on_both_carriers() {
+    let stylus = Frame::new(
+        Channel::Input,
+        InputEvent::Stylus {
+            x: 0.4,
+            y: 0.6,
+            pressure: 0.85,
+            tilt_x: -0.25,
+            tilt_y: 0.5,
+            buttons: 0b001,
+            phase: pinnace_core::input::StylusPhase::Move,
+        }
+        .encode(),
+    )
+    .unwrap();
+
+    let (mut accepted, connected) = stream_pair(64 * 1024).await;
+    accepted.admit();
+    accepted.enter_session();
+    connected.enter_session();
+    connected.send(stylus.clone()).await.unwrap();
+    assert_eq!(accepted.recv().await.unwrap(), stylus);
+
+    let (_listener, mut accepted, connected) = quic_pair().await;
+    accepted.admit();
+    accepted.enter_session();
+    connected.enter_session();
+    connected.send(stylus.clone()).await.unwrap();
+    assert_eq!(accepted.recv().await.unwrap(), stylus);
+}

@@ -222,6 +222,12 @@ private struct Vectors: Codable, Equatable {
       .requestHostFile(id: "host_1"),
       .subscribeHostFiles,
       .fetchHostFeatures,
+      .subscribeAuthPrompts,
+      .authPromptRespond(id: "auth_1", approved: true, password: "secret"),
+      .authPromptRespond(id: "auth_1", approved: false, password: nil),
+      .restartManagedService(service: .orca),
+      .restartManagedService(service: .pinnaceHostSelf),
+      .subscribeCursorShape,
     ]
     let responses: [ControlResponse] = [
       .sessionReady(display: DisplaySize(width: 1180, height: 2556), videoCodec: .hevc, audioCodec: .aacELD),
@@ -259,6 +265,20 @@ private struct Vectors: Codable, Equatable {
         id: "host_1", name: "notes.txt", size: 42, mime: nil, sha256: nil, chunkSize: 262_144
       )),
       .hostFeatures(features: [.launcher, .dynamicStreamControl, .richClipboard, .fileTransfer, .windowSettled, .clipboard]),
+      .hostFeatures(features: [
+        .launcher, .dynamicStreamControl, .richClipboard, .fileTransfer, .windowSettled, .clipboard,
+        .stylusPressure, .authApproval, .processRecovery, .cursorShape,
+      ]),
+      .authPromptDetected(prompt: AuthPromptInfo(
+        id: "auth_1", kind: .touchID, appName: "SecurityAgent",
+        bundleID: "com.apple.SecurityAgent", reason: "Install helper"
+      )),
+      .authPromptDismissed(id: "auth_1"),
+      .authPromptResult(id: "auth_1", ok: true, reason: nil),
+      .authPromptResult(id: "auth_1", ok: false, reason: "wrong password"),
+      .managedServiceRestarted(service: .orca, ok: true, message: "restarted"),
+      .managedServiceRestarted(service: .pinnaceHostSelf, ok: false, message: nil),
+      .cursorShape(shape: .iBeam),
     ]
     let messages = try requests.map { Message(direction: "request", cbor: hex(try CBOREncoder().encode($0))) }
       + responses.map { Message(direction: "response", cbor: hex(try CBOREncoder().encode($0))) }
@@ -276,6 +296,8 @@ private struct Vectors: Codable, Equatable {
       .scroll(x: 0.5, y: 0.5, dx: 0, dy: 0.5, phase: .momentumBegan),
       .magnify(x: 0.5, y: 0.5, amount: -0.5, phase: .ended),
       .key(keysym: Keysym.returnKey, down: false),
+      .stylus(x: 0.5, y: 0.25, pressure: 0.75, tiltX: -0.25, tiltY: 0.5, buttons: PointerButtons.left.rawValue, phase: .move),
+      .stylus(x: 0.5, y: 0.25, pressure: 0, tiltX: 0, tiltY: 0, buttons: 0, phase: .hover),
     ]
     let blobs: [Blob] = [
       .appIcon(path: "/System/Applications/Notes.app", png: Data([0x89, 0x50, 0x4E, 0x47])),

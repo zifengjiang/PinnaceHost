@@ -49,7 +49,8 @@ import Testing
   }
 
   @Test func lengthsAreRefusedBeforeThePayloadArrives() {
-    #expect(error(from: .client, header(RelayChannel.input.rawValue, length: 19)) == .frameTooLarge(19))
+    #expect(error(from: .client, header(RelayChannel.input.rawValue, length: 23)) == nil)
+    #expect(error(from: .client, header(RelayChannel.input.rawValue, length: 24)) == .frameTooLarge(24))
     #expect(error(from: .host, header(RelayChannel.audio.rawValue, length: (64 << 10) + 1)) == .frameTooLarge((64 << 10) + 1))
     #expect(error(from: .host, header(RelayChannel.bottle.rawValue, length: 257)) == .frameTooLarge(257))
     #expect(error(from: .host, header(RelayChannel.control.rawValue, length: (1 << 20) + 1)) == .frameTooLarge((1 << 20) + 1))

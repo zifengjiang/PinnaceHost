@@ -88,6 +88,12 @@
     },
     {
       "payload" : "040000ff0d00"
+    },
+    {
+      "payload" : "053f0000003e8000003f400000be8000003f0000000102"
+    },
+    {
+      "payload" : "053f0000003e8000000000000000000000000000000000"
     }
   ],
   "messages" : [
@@ -232,6 +238,30 @@
       "direction" : "request"
     },
     {
+      "cbor" : "a1182da0",
+      "direction" : "request"
+    },
+    {
+      "cbor" : "a1182ea30066617574685f3101f50266736563726574",
+      "direction" : "request"
+    },
+    {
+      "cbor" : "a1182ea20066617574685f3101f4",
+      "direction" : "request"
+    },
+    {
+      "cbor" : "a1182fa10000",
+      "direction" : "request"
+    },
+    {
+      "cbor" : "a1182fa10001",
+      "direction" : "request"
+    },
+    {
+      "cbor" : "a11830a0",
+      "direction" : "request"
+    },
+    {
       "cbor" : "a109a300a20019049c011909fc01000200",
       "direction" : "response"
     },
@@ -325,6 +355,38 @@
     },
     {
       "cbor" : "a1182ba10086000708090a0b",
+      "direction" : "response"
+    },
+    {
+      "cbor" : "a1182ba1008a000708090a0b0c0d0e0f",
+      "direction" : "response"
+    },
+    {
+      "cbor" : "a1182ca100a50066617574685f310100026d53656375726974794167656e740377636f6d2e6170706c652e53656375726974794167656e74046e496e7374616c6c2068656c706572",
+      "direction" : "response"
+    },
+    {
+      "cbor" : "a1182da10066617574685f31",
+      "direction" : "response"
+    },
+    {
+      "cbor" : "a1182ea20066617574685f3101f5",
+      "direction" : "response"
+    },
+    {
+      "cbor" : "a1182ea30066617574685f3101f4026e77726f6e672070617373776f7264",
+      "direction" : "response"
+    },
+    {
+      "cbor" : "a1182fa3000001f50269726573746172746564",
+      "direction" : "response"
+    },
+    {
+      "cbor" : "a1182fa2000101f4",
+      "direction" : "response"
+    },
+    {
+      "cbor" : "a11830a10001",
       "direction" : "response"
     }
   ],

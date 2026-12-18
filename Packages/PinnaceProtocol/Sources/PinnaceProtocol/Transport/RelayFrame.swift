@@ -40,7 +40,8 @@ extension RelayChannel {
     case (.video, _), (.blob, .host): Relay.maxFrameSize
     case (.blob, .client): Relay.clientBlobLimit
     case (.videoPart, _), (.audio, .host): 64 << 10
-    case (.input, .client): 18
+    // Stylus events are 23 bytes.
+    case (.input, .client): 23
     case (.report, .client): 24
     case (.ping, _), (.pong, _): 8
     case (.bottle, _): 256
