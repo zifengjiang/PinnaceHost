@@ -36,3 +36,6 @@ AuthKey_*.p8
 # Editors
 .vscode/
 .idea/
+
+# TLA+ / TLC model checker output
+states/
