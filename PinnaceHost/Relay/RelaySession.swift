@@ -75,7 +75,7 @@ nonisolated final class RelaySession: @unchecked Sendable {
   private let onBlob: @Sendable (Blob) -> Void
   /// Called once the phone is let in, when it stops counting toward `Relay.maxUnadmitted`.
   private let onAdmitted: @Sendable () -> Void
-  private let onFinished: @Sendable (Bool) -> Void
+  private let onFinished: @Sendable (Bool, MutedAudioHandoff?) -> Void
   /// Input is handed on by a single task, in the order it came, so a press never overtakes the move before it, nor an
   /// edit the one before it; a slow request like the launcher's never holds it up.
   private let input: AsyncStream<RelayInput>.Continuation
@@ -137,7 +137,7 @@ nonisolated final class RelaySession: @unchecked Sendable {
     onTransferControl: @escaping @Sendable (ControlRequest) -> Void,
     onBlob: @escaping @Sendable (Blob) -> Void,
     onAdmitted: @escaping @Sendable () -> Void,
-    onFinished: @escaping @Sendable (Bool) -> Void
+    onFinished: @escaping @Sendable (Bool, MutedAudioHandoff?) -> Void
   ) {
     self.id = id
     queue = DispatchQueue(label: "PinnaceHost.relay.\(id.uuidString.prefix(8))", qos: .userInteractive)
@@ -883,10 +883,10 @@ nonisolated final class RelaySession: @unchecked Sendable {
     if case .awaitingPassword(paired: true) = admission { Task { [trust] in await trust.passwordAbandoned() } }
     deadlines?.cancel()
     deadlines = nil
-    streamer?.stop()
+    let audioHandoff = streamer?.stopDetachingMutedAudioIfRecentlyActive()
     streamer = nil
     CameraFeed.shared.leave(id)
     connection.close()
-    onFinished(sessionStarted)
+    onFinished(sessionStarted, audioHandoff)
   }
 }

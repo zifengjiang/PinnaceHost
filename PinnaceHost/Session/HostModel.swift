@@ -55,6 +55,8 @@ final class HostModel {
   /// it.
   @ObservationIgnored private let stageLifecycle = HostStageLifecycle<VirtualDisplay>()
   private var stage: VirtualDisplay? { stageLifecycle.stage }
+  /// Pauses active media and holds the detached muted audio tap briefly when the last session disconnects.
+  @ObservationIgnored private let disconnectMediaPause = DisconnectMediaPauseController()
   /// Coordinates switching between `.singleApp` and `.fullDesktop` mode.
   @ObservationIgnored private var desktopMode: DesktopModeController!
   /// The windows shown on the stage.
@@ -323,6 +325,7 @@ final class HostModel {
       guard let self else { return }
       for id in Array(stageLifecycle.viewers.keys) { await endSession(id: id) }
       await stageLifecycle.waitForTeardown()
+      await disconnectMediaPause.waitForIdle()
     }
   }
 
@@ -337,6 +340,7 @@ final class HostModel {
         key: key,
         name: trust?.displayName(for: key, fallback: "另一台设备") ?? "另一台设备",
         onBeforeAcquireStage: { [self] in
+          disconnectMediaPause.cancelForNewSession()
           spareRelease?.cancel()
           var activity: IOPMAssertionID = 0
           IOPMAssertionDeclareUserActivity("Pinnace" as CFString, kIOPMUserActiveLocal, &activity)
@@ -438,7 +442,13 @@ final class HostModel {
 
   /// Once the last session ends, gives the Mac back at once, then puts back the windows shown, and keeps the stage
   /// `spareTime` for the phone to come back to (or releases it immediately if ending from `.fullDesktop` mode).
-  func endSession(id: UUID) async {
+  func endSession(id: UUID, audioHandoff: MutedAudioHandoff? = nil) async {
+    var handoffConsumed = false
+    defer {
+      if !handoffConsumed {
+        audioHandoff?.stop()
+      }
+    }
     windowSettler.unsubscribe(session: id)
     clipboardSync.unsubscribe(session: id)
     authPromptMonitor.unsubscribe(session: id)
@@ -448,6 +458,13 @@ final class HostModel {
       id: id,
       onViewerRemoved: { [self] wasController in
         activeSessionCount = viewers.count
+        if viewers.isEmpty && stageLifecycle.startingSessions.isEmpty, let audioHandoff {
+          handoffConsumed = true
+          disconnectMediaPause.beginPauseAndMuteHold(handoff: audioHandoff)
+        } else if let audioHandoff {
+          handoffConsumed = true
+          audioHandoff.stop()
+        }
         if wasController {
           // A phone gone mid-drag or with a modifier down would leave it held, and the Mac's own clicks and typing with it.
           pointer.releaseButtons()
@@ -750,7 +767,13 @@ final class HostModel {
         return try await self.beginSession(id: id, options: options, role: role, key: key)
       },
       onResize: { [weak self] id, geometry in await self?.resize(session: id, to: geometry) },
-      onEndSession: { [weak self] id in await self?.endSession(id: id) },
+      onEndSession: { [weak self] id, audioHandoff in
+        guard let self else {
+          audioHandoff?.stop()
+          return
+        }
+        await self.endSession(id: id, audioHandoff: audioHandoff)
+      },
       onInput: { [weak self] id, input in self?.handleInput(input, from: id) },
       onControl: { [weak self] id, request, reply in await self?.handleControl(request, from: id, reply: reply) },
       onTransferControl: { [weak self] id, request in self?.handleTransferControl(request, from: id) },

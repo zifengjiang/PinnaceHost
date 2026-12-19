@@ -59,6 +59,7 @@
 				Session/ClipboardSync.swift,
 				Session/CursorShapeMonitor.swift,
 				Session/DesktopModeController.swift,
+				Session/DisconnectMediaPauseController.swift,
 				Session/FileTransferManager.swift,
 				Session/HostStageLifecycle.swift,
 				Session/ManagedServiceController.swift,

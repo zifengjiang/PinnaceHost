@@ -153,6 +153,7 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
   private var encoder: VTCompressionSession?
   private var encoderFormat: (width: Int, height: Int, pixelFormat: OSType)?
   private let audioPipeline: AudioPipeline
+  private let audioActivity: AudioActivityTracker
   private let audioPathHint: @Sendable () -> AudioPathHint
   /// The Mac's sound, tapped for as long as the stream runs. Defaults to muted on the Mac (`muteHostAudio = true`,
   /// `CATapMutedWhenTapped`) so local speakers stay silent while the client plays audio, unless the client explicitly
@@ -234,6 +235,7 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     baseSizeOverride: DisplaySize? = nil,
     audioPathHint: @escaping @Sendable () -> AudioPathHint = { .lanDirect },
     muteHostAudio: Bool = SystemAudioTapTopology.defaultMuteHostAudio,
+    audioActivityClockNs: (@Sendable () -> UInt64)? = nil,
     startupHooks: StartupHooks? = nil
   ) {
     self.displayID = displayID
@@ -254,6 +256,11 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     self.send = send
     self.onQuality = onQuality
     self.backlog = backlog
+    self.audioActivity = if let audioActivityClockNs {
+      AudioActivityTracker(clockNs: audioActivityClockNs)
+    } else {
+      AudioActivityTracker()
+    }
     self.audioPipeline = AudioPipeline(
       enabled: audio,
       send: { data in send(.audio, data) },
@@ -305,10 +312,12 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
             return
           }
           let pipeline = self.audioPipeline
+          let activity = self.audioActivity
           let initialMute = self.muteHostAudio
           let initialMode = self.activeDeliveryMode
-          let onBuffer: @Sendable (AVAudioPCMBuffer, UInt64) -> Void = { buffer, capturedAtUs in
-            pipeline.ingest(buffer, capturedAtUs: capturedAtUs)
+          let onBuffer: @Sendable (AVAudioPCMBuffer, UInt64) -> Void = { [weak pipeline] buffer, capturedAtUs in
+            activity.observe(buffer)
+            pipeline?.ingest(buffer, capturedAtUs: capturedAtUs)
           }
           let tap: any SystemAudioTapping = if let startupHooks {
             startupHooks.makeAudioTap(pipeline.queue, initialMute, initialMode, onBuffer)
@@ -408,7 +417,7 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
 
   public func stop() {
     let runStop = { [self] in
-      stopOnQueue()
+      _ = stopOnQueue(detachMutedAudioWindowNs: nil)
     }
     if DispatchQueue.getSpecific(key: queueKey) != nil {
       runStop()
@@ -417,8 +426,23 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     }
   }
 
-  private func stopOnQueue() {
-    guard !isStopped else { return }
+  /// Stops screen/video/network-audio streaming immediately; if the Mac speakers are currently muted and real audio
+  /// activity was observed within `recentWindowNs`, detaches and returns the still-muted `SystemAudioTapping` handle
+  /// so `HostModel` can pause active media before releasing local speakers. Otherwise stops the tap synchronously.
+  public func stopDetachingMutedAudioIfRecentlyActive(
+    recentWindowNs: UInt64 = AudioActivityTracker.defaultRecentActivityWindowNs
+  ) -> MutedAudioHandoff? {
+    let runStop = { [self] in
+      stopOnQueue(detachMutedAudioWindowNs: recentWindowNs)
+    }
+    if DispatchQueue.getSpecific(key: queueKey) != nil {
+      return runStop()
+    }
+    return queue.sync(execute: runStop)
+  }
+
+  private func stopOnQueue(detachMutedAudioWindowNs: UInt64?) -> MutedAudioHandoff? {
+    guard !isStopped else { return nil }
     isStopped = true
     captureGeneration &+= 1
     // A suspended source can't be let go of.
@@ -427,11 +451,22 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate, @
     timer = nil
     stream?.stopCapture { _ in }
     stream = nil
-    systemAudio?.stop()
-    systemAudio = nil
+    let handoff: MutedAudioHandoff?
+    if let windowNs = detachMutedAudioWindowNs,
+       let tap = systemAudio,
+       muteHostAudio,
+       audioActivity.wasRecentlyActive(within: windowNs) {
+      systemAudio = nil
+      handoff = MutedAudioHandoff(tap: tap, activity: audioActivity)
+    } else {
+      systemAudio?.stop()
+      systemAudio = nil
+      handoff = nil
+    }
     audioPipeline.stop()
     encoder.map(VTCompressionSessionInvalidate)
     encoder = nil
+    return handoff
   }
 
   /// Switches the capture target (display ID, desktop mode, menu bar crop, and/or geometry) mid-session without

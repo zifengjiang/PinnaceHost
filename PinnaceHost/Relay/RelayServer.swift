@@ -33,7 +33,7 @@ final class RelayServer {
   private let onBeginSession: @MainActor (UUID, SessionOptions, SessionRole, String) async throws -> SessionStart
   /// Resizes the display; `displayResized(to:)` tells every session.
   private let onResize: @MainActor (UUID, DisplaySize) async -> Void
-  private let onEndSession: @MainActor (UUID) async -> Void
+  private let onEndSession: @MainActor (UUID, MutedAudioHandoff?) async -> Void
   private let onInput: @MainActor (UUID, RelayInput) async -> Void
   private let onControl: @MainActor (UUID, ControlRequest, Reply) async -> Void
   private let onTransferControl: @Sendable (UUID, ControlRequest) -> Void
@@ -55,7 +55,7 @@ final class RelayServer {
     extendedFeatures: [HostFeature],
     onBeginSession: @escaping @MainActor (UUID, SessionOptions, SessionRole, String) async throws -> SessionStart,
     onResize: @escaping @MainActor (UUID, DisplaySize) async -> Void,
-    onEndSession: @escaping @MainActor (UUID) async -> Void,
+    onEndSession: @escaping @MainActor (UUID, MutedAudioHandoff?) async -> Void,
     onInput: @escaping @MainActor (UUID, RelayInput) async -> Void,
     onControl: @escaping @MainActor (UUID, ControlRequest, Reply) async -> Void,
     onTransferControl: @escaping @Sendable (UUID, ControlRequest) -> Void,
@@ -231,13 +231,20 @@ final class RelayServer {
       onAdmitted: { [weak self] in
         Task { @MainActor [weak self] in self?.unadmitted.removeAll { $0.id == id } }
       },
-      onFinished: { [weak self] started in
+      onFinished: { [weak self] started, audioHandoff in
         Task { @MainActor [weak self] in
-          guard let self else { return }
+          guard let self else {
+            audioHandoff?.stop()
+            return
+          }
           self.unadmitted.removeAll { $0.id == id }
           self.sessions.removeValue(forKey: id)
           _ = self.sessionRegistry.withLock { $0.removeValue(forKey: id) }
-          if started { await self.onEndSession(id) }
+          if started {
+            await self.onEndSession(id, audioHandoff)
+          } else {
+            audioHandoff?.stop()
+          }
         }
       }
     )
